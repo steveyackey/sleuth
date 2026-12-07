@@ -1,6 +1,6 @@
-use crate::rules::{file_hint, home_rules, ArtifactKind, Safety, APP_DATA_DIRS, OPEN, SYSTEM_RULES, UNREADABLE_HINT, USERS_DIR};
+use crate::rules::{file_hint, home_rules, ArtifactKind, Safety, APP_DATA_DIRS, BLOCKED_HINT, OPEN, SYSTEM_RULES, UNREADABLE_HINT, USERS_DIR};
 use crate::nix::{NixReport, PinKind};
-use crate::scan::{Node, ScanResult};
+use crate::scan::{Node, ScanResult, Stats};
 use crate::sys::{SystemFacts, Volume};
 use crate::util::*;
 use serde::Serialize;
@@ -29,6 +29,9 @@ pub struct Report {
     pub seconds: f64,
     pub unreadable_dirs: u64,
     pub unreadable_examples: Vec<PathBuf>,
+    /// Folders whose open never answered and were skipped rather than hanging the walk.
+    pub blocked_dirs: u64,
+    pub blocked_examples: Vec<PathBuf>,
     pub skipped_mounts: Vec<PathBuf>,
     pub volume: Option<Volume>,
     /// Used on the volume but not found under root.
@@ -167,13 +170,13 @@ fn top_children(n: &Node, min: u64, k: usize) -> Vec<(String, u64)> {
 pub fn build(
     res: &ScanResult,
     root: &Path,
-    stats: (u64, u64, f64, u64, Vec<PathBuf>, Vec<PathBuf>),
+    stats: Stats,
     volume: Option<Volume>,
     system: Option<SystemFacts>,
     nix: Option<NixReport>,
     o: &Opts,
 ) -> Report {
-    let (files, dirs, seconds, unreadable, unreadable_examples, skipped_mounts) = stats;
+    let Stats { files, dirs, seconds, denied: unreadable, denied_paths: unreadable_examples, blocked, blocked_paths: blocked_examples, skipped_mounts } = stats;
     let total = res.root.size;
     let min_tree = ((total as f64) * o.min_pct / 100.0) as u64;
     let home = home().unwrap_or_default();
@@ -340,6 +343,8 @@ pub fn build(
         seconds,
         unreadable_dirs: unreadable,
         unreadable_examples,
+        blocked_dirs: blocked,
+        blocked_examples,
         skipped_mounts,
         volume,
         outside_scan,
@@ -672,6 +677,14 @@ pub fn text(r: &Report, top: usize) -> String {
             yellow(&group(r.unreadable_dirs)),
             UNREADABLE_HINT,
             r.unreadable_examples.first().map(|p| dim(&format!(" (e.g. {})", tilde(p)))).unwrap_or_default()
+        ));
+    }
+    if r.blocked_dirs > 0 {
+        sys_lines.push(format!(
+            "{} folders never answered and were skipped instead of hanging the walk. {}{}",
+            yellow(&group(r.blocked_dirs)),
+            BLOCKED_HINT,
+            r.blocked_examples.first().map(|p| dim(&format!(" (e.g. {})", tilde(p)))).unwrap_or_default()
         ));
     }
     if !r.skipped_mounts.is_empty() {

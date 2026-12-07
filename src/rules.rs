@@ -195,6 +195,12 @@ pub const UNREADABLE_HINT: &str = "Give your terminal Full Disk Access: System S
 #[cfg(target_os = "linux")]
 pub const UNREADABLE_HINT: &str = "Run with sudo to include them (~ still means your home)";
 
+/// What to do about folders whose open never returned.
+#[cfg(target_os = "macos")]
+pub const BLOCKED_HINT: &str = "macOS gates those app containers behind consent, so opening them waits for a prompt nothing can answer; Full Disk Access unlocks them: System Settings › Privacy & Security › Full Disk Access";
+#[cfg(target_os = "linux")]
+pub const BLOCKED_HINT: &str = "the mount stopped responding; check it (a stale network mount?) and run again";
+
 /// Absolute, outside-home locations (seen when scanning / or a system folder).
 #[cfg(target_os = "macos")]
 pub const SYSTEM_RULES: &[Rule] = &[
