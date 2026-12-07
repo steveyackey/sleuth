@@ -35,7 +35,10 @@ sleuth ~ --bench          # find the fastest thread count here; then export SLEU
 ```
 
 For complete results on macOS, give your terminal **Full Disk Access**
-(System Settings › Privacy & Security). Without it, macOS hides folders like `~/.Trash` and Mail.
+(System Settings › Privacy & Security). Without it, macOS hides folders like `~/.Trash` and Mail,
+and some app containers (`~/Library/Containers`, `~/Library/Group Containers`) never finish opening.
+sleuth gives up on a folder that doesn't answer within a couple of seconds, skips it and says so,
+so a scan always finishes.
 On Linux, `sudo` lets sleuth read root-only folders and check every process for deleted-but-open files.
 
 ## What it reports
@@ -63,8 +66,9 @@ On Linux, `sudo` lets sleuth read root-only folders and check every process for 
     about Determinate Nix, and on NixOS it gives `configuration.nix` options rather than nix.conf edits. Deleting old
     NixOS system generations also refreshes the boot menu
 - **OUTSIDE THE WALK**: space a folder walk can't see. On macOS: other APFS volumes on the same disk (Nix store,
-  VM/swap, Preboot) and local Time Machine snapshots. On Linux: deleted files still held open by running processes,
-  and other mounts it skipped. Both list folders it couldn't read.
+  VM/swap, Preboot), local Time Machine snapshots, and app containers macOS never lets a scan open. On Linux: deleted
+  files still held open by running processes, and other mounts it skipped. Both list folders it couldn't read or that
+  never answered.
 
 ## Why it's fast
 

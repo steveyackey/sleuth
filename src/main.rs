@@ -21,13 +21,16 @@ const WHOLE: &str = "The whole Mac (apps, /Library, /private/var, other users)";
 const WHOLE: &str = "The whole root filesystem (/usr, /var, /opt, /nix, other users)";
 
 #[cfg(target_os = "macos")]
-const OUTSIDE: &str = "Space a folder walk can't see: other volumes (swap, Preboot), snapshots, unreadable folders";
+const OUTSIDE: &str = "Space a folder walk can't see: other volumes (swap, Preboot), snapshots, unreadable folders, app containers macOS won't open";
 #[cfg(target_os = "linux")]
 const OUTSIDE: &str = "Space a folder walk can't see: deleted files still held open, other mounts, unreadable folders";
 
 #[cfg(target_os = "macos")]
-const ACCESS_TIP: &str = "  • Seeing \"N folders were unreadable\"? Give your terminal Full Disk Access:
-    System Settings › Privacy & Security › Full Disk Access
+const ACCESS_TIP: &str = "  • Seeing \"N folders were unreadable\" or \"never answered\"? Give your terminal
+    Full Disk Access: System Settings › Privacy & Security › Full Disk Access
+    Without it macOS hides folders like Mail and ~/.Trash, and app containers
+    (~/Library/Containers, ~/Library/Group Containers) never finish opening: sleuth
+    gives up on them after a moment and says so, instead of hanging.
   • sudo sleuth / also counts root-only folders; ~ still means your home.";
 #[cfg(target_os = "linux")]
 const ACCESS_TIP: &str = "  • sudo sleuth / also counts root-only folders (/var/lib/docker, journals) and every
@@ -286,14 +289,7 @@ fn main() {
         facts
     });
 
-    let stats = (
-        scanner.files.load(Relaxed),
-        scanner.dirs.load(Relaxed),
-        secs,
-        scanner.denied.load(Relaxed),
-        scanner.denied_paths.lock().unwrap().clone(),
-        scanner.skipped_mounts.lock().unwrap().clone(),
-    );
+    let stats = scanner.stats(secs);
     let opts = report::Opts {
         depth: args.depth,
         min_pct: args.min_pct,
