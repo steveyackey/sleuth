@@ -1,5 +1,5 @@
 use crate::rules::{file_hint, home_rules, ArtifactKind, Safety, APP_DATA_DIRS, BLOCKED_HINT, OPEN, SYSTEM_RULES, UNREADABLE_HINT, USERS_DIR};
-use crate::nix::{NixReport, PinKind};
+use crate::nix::{self, NixReport, PinKind};
 use crate::scan::{Node, ScanResult, Stats};
 use crate::sys::{SystemFacts, Volume};
 use crate::util::*;
@@ -121,9 +121,14 @@ pub struct FileOut {
     pub size: u64,
     pub mtime: i64,
     pub hint: Option<String>,
+    /// How to delete it; None when it must not be deleted by hand (the hint says why).
+    #[serde(skip)]
+    pub command: Option<String>,
 }
 
 pub struct Opts {
+    /// The invoking user's home, where the home-relative rules apply.
+    pub home: PathBuf,
     pub depth: usize,
     pub min_pct: f64,
     pub top: usize,
@@ -163,6 +168,14 @@ fn union_size(mut items: Vec<(PathBuf, u64)>) -> u64 {
     total
 }
 
+/// Why a file must not be deleted by hand, if so. Such files are listed, but never get a command.
+fn hands_off(p: &Path) -> Option<&'static str> {
+    if nix::in_store(p) {
+        return Some("managed by Nix, don't delete by hand; nix-store --gc frees it once nothing uses it");
+    }
+    None
+}
+
 fn top_children(n: &Node, min: u64, k: usize) -> Vec<(String, u64)> {
     n.children.iter().filter(|c| c.size >= min).take(k).map(|c| (c.name.to_string_lossy().into_owned(), c.size)).collect()
 }
@@ -179,7 +192,7 @@ pub fn build(
     let Stats { files, dirs, seconds, denied: unreadable, denied_paths: unreadable_examples, blocked, blocked_paths: blocked_examples, skipped_mounts } = stats;
     let total = res.root.size;
     let min_tree = ((total as f64) * o.min_pct / 100.0) as u64;
-    let home = home().unwrap_or_default();
+    let home = &o.home;
 
     // --- known locations
     let mut suspects: Vec<Suspect> = Vec::new();
@@ -230,7 +243,7 @@ pub fn build(
     if let Some(users) = res.root.find(root, &in_scan_ns(root, Path::new(USERS_DIR))) {
         for c in users.children.iter().filter(|c| c.size >= 1_000_000_000) {
             let p = in_scan_ns(root, &Path::new(USERS_DIR).join(&c.name));
-            if pretty(&p) == home || ["Shared", "linuxbrew", "lost+found"].iter().any(|n| c.name == *n) {
+            if pretty(&p) == *home || ["Shared", "linuxbrew", "lost+found"].iter().any(|n| c.name == *n) {
                 continue;
             }
             suspects.push(Suspect {
@@ -245,6 +258,7 @@ pub fn build(
             });
         }
     }
+    suspects.retain(|s| !nix::in_store(&s.path));
     // subtract nested suspects so nothing is double counted
     let paths: Vec<(PathBuf, u64)> = suspects.iter().map(|s| (s.path.clone(), s.size)).collect();
     for s in suspects.iter_mut() {
@@ -265,6 +279,10 @@ pub fn build(
     let mut groups: BTreeMap<ArtifactKind, Vec<ArtifactOut>> = BTreeMap::new();
     for a in &res.artifacts {
         if a.size < a.kind.min_size() || a.size < 1_000_000 {
+            continue;
+        }
+        // Part of a package, not a project; the Nix section covers the store.
+        if nix::in_store(&a.path) {
             continue;
         }
         // Already covered by a suspect (e.g. venvs inside the uv cache, node_modules in ~/.npm/_npx).
@@ -316,11 +334,15 @@ pub fn build(
         .largest_files
         .iter()
         .take(o.top)
-        .map(|f| FileOut {
-            hint: file_hint(&f.path.file_name().unwrap_or_default().to_string_lossy()).map(String::from),
-            path: f.path.clone(),
-            size: f.size,
-            mtime: f.mtime,
+        .map(|f| {
+            let keep = hands_off(&f.path);
+            FileOut {
+                hint: keep.or_else(|| file_hint(&f.path.file_name().unwrap_or_default().to_string_lossy())).map(String::from),
+                path: f.path.clone(),
+                size: f.size,
+                mtime: f.mtime,
+                command: keep.is_none().then(|| format!("rm {}", shq(&f.path))),
+            }
         })
         .collect();
 
@@ -412,7 +434,7 @@ fn actions(suspects: &[Suspect], artifacts: &[ArtifactGroup], nix: Option<&NixRe
                 id: "nix-garbage".into(),
                 kind: "nix-garbage",
                 label: format!("Nix garbage ({} paths nothing references)", n.dead_paths),
-                path: Some("/nix/store".into()),
+                path: Some(nix::STORE.into()),
                 bytes: n.dead_bytes,
                 safety: Safety::Safe,
                 command: "nix-store --gc".into(),
@@ -451,6 +473,7 @@ fn actions(suspects: &[Suspect], artifacts: &[ArtifactGroup], nix: Option<&NixRe
         }
     }
     for f in files.iter().filter(|f| f.size >= min) {
+        let Some(command) = f.command.clone() else { continue };
         v.push(Action {
             id: format!("large-file:{}", pretty(&f.path).display()),
             kind: "large-file",
@@ -458,7 +481,7 @@ fn actions(suspects: &[Suspect], artifacts: &[ArtifactGroup], nix: Option<&NixRe
             path: Some(pretty(&f.path)),
             bytes: f.size,
             safety: Safety::Review,
-            command: format!("rm {}", shq(&f.path)),
+            command,
             needs_sudo: false,
             stale: false,
             note: format!("modified {}", age(f.mtime)),
@@ -770,7 +793,98 @@ pub fn script(r: &Report) -> String {
     let _ = writeln!(o, "\n# ===== Largest files =====");
     for f in &r.largest_files {
         let _ = writeln!(o, "# {:>8}  {}{}", human(f.size), age(f.mtime), f.hint.as_deref().map(|h| format!(" · {h}")).unwrap_or_default());
-        let _ = writeln!(o, "# rm {}", shq(&f.path));
+        let _ = match &f.command {
+            Some(c) => writeln!(o, "# {c}"),
+            None => writeln!(o, "#   leave alone: {:?}", pretty(&f.path)),
+        };
     }
     o
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scan::{Artifact, BigFile};
+
+    const MB: u64 = 1_000_000;
+
+    fn file(path: impl Into<PathBuf>) -> BigFile {
+        BigFile { path: path.into(), size: 500 * MB, mtime: now() - 5 * 86400 }
+    }
+
+    fn artifact(kind: ArtifactKind, path: &str) -> Artifact {
+        Artifact { kind, path: path.into(), size: 2000 * MB, project_newest: now() - 5 * 86400 }
+    }
+
+    fn report(root: Node, home: &str, largest_files: Vec<BigFile>, artifacts: Vec<Artifact>) -> Report {
+        let root_path = PathBuf::from(&root.name);
+        let stats = Stats {
+            files: 0, dirs: 0, seconds: 0.0, denied: 0, denied_paths: vec![], blocked: 0, blocked_paths: vec![], skipped_mounts: vec![],
+        };
+        let opts = Opts { home: home.into(), depth: 3, min_pct: 1.0, top: 50, stale_days: 90, min_suspect: 100 * MB };
+        build(&ScanResult { root, largest_files, artifacts }, &root_path, stats, None, None, None, &opts)
+    }
+
+    fn report_of(largest_files: Vec<BigFile>, artifacts: Vec<Artifact>) -> Report {
+        report(Node::stub("/", 9000 * MB, vec![]), "/home/u", largest_files, artifacts)
+    }
+
+    /// Everything sleuth can print for a report: --actions, --json, --script and the terminal text.
+    fn outputs(r: &Report) -> Vec<(&'static str, String)> {
+        let actions: Vec<String> = r.actions.iter().map(|a| serde_json::to_string(a).unwrap()).collect();
+        vec![
+            ("--actions", actions.join("\n")),
+            ("--json", serde_json::to_string_pretty(r).unwrap()),
+            ("--script", script(r)),
+            ("text", text(r, 50)),
+        ]
+    }
+
+    /// Lines in any output that suggest a command on `path`. Every such command quotes the path.
+    fn commands_on(r: &Report, path: &str) -> Vec<String> {
+        outputs(r)
+            .into_iter()
+            .flat_map(|(which, out)| out.lines().map(|l| format!("{which}: {l}")).collect::<Vec<_>>())
+            .filter(|l| {
+                let l = l.replace(r#"\""#, "\"");
+                ["rm", "rm -rf", "--manifest-path", "git -C"].iter().any(|c| l.contains(&format!("{c} \"{path}")))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn nothing_suggests_deleting_from_the_nix_store() {
+        use ArtifactKind::*;
+        let kinds = [NodeModules, RustTarget, PythonVenv, GradleBuild, DotnetBuild, CocoaPods, JsBuildCache, Terraform, GitRepo];
+        let artifacts = kinds.iter().map(|&k| artifact(k, &format!("/nix/store/abc-pkg-1.0/{k:?}"))).collect();
+        let r = report_of(vec![file("/nix/store/abc-pkg-1.0/bin/big")], artifacts);
+
+        assert_eq!(commands_on(&r, "/nix/store/"), Vec::<String>::new());
+        assert!(r.artifacts.is_empty(), "store paths are not project leftovers");
+        assert_eq!((r.reclaimable_safe, r.reclaimable_review), (0, 0));
+        // The file is still shown, with the reason there is no command for it.
+        assert_eq!(r.largest_files.len(), 1);
+        assert!(r.largest_files[0].hint.as_deref().unwrap_or("").contains("Nix"), "{:?}", r.largest_files[0].hint);
+    }
+
+    #[test]
+    fn a_suspect_in_the_nix_store_is_not_suggested() {
+        let caches = Node::stub(".gradle", 800 * MB, vec![Node::stub("caches", 800 * MB, vec![])]);
+        let r = report(Node::stub("/nix/store/abc-home", 800 * MB, vec![caches]), "/nix/store/abc-home", vec![], vec![]);
+        assert_eq!(commands_on(&r, "/nix/store/"), Vec::<String>::new());
+        assert!(r.suspects.is_empty());
+        assert_eq!(r.reclaimable_safe, 0);
+    }
+
+    #[test]
+    fn paths_outside_the_nix_store_still_get_commands() {
+        let caches = Node::stub(".gradle", 800 * MB, vec![Node::stub("caches", 800 * MB, vec![])]);
+        let home = Node::stub("/srv/u", 800 * MB, vec![caches]);
+        let r = report(home, "/srv/u", vec![file("/nix/storefront/big")], vec![artifact(ArtifactKind::NodeModules, "/srv/web/node_modules")]);
+        let cmds: Vec<&str> = r.actions.iter().map(|a| a.command.as_str()).collect();
+        for want in [r#"rm -rf "/srv/u/.gradle/caches""#, r#"rm -rf "/srv/web/node_modules""#, r#"rm "/nix/storefront/big""#] {
+            assert!(cmds.contains(&want), "missing {want} in {cmds:?}");
+        }
+        assert_eq!(r.reclaimable_safe, 2800 * MB);
+    }
 }

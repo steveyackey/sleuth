@@ -53,8 +53,9 @@ On Linux, `sudo` lets sleuth read root-only folders and check every process for 
   - `YOURS`: your data, shown so you know where it is
 - **PROJECT LEFTOVERS**: `node_modules`, Rust `target/`, .NET `bin/obj`, Gradle builds, venvs, Pods, `.next`,
   `.terraform`, and huge `.git` folders. Each is flagged **stale** when the project itself (not its build output)
-  hasn't changed in 90+ days.
-- **LARGEST FILES**, with hints (installer, VM disk, disk image, archive, …).
+  hasn't changed in 90+ days. Packages in `/nix/store` aren't projects and are left to NIX STORE.
+- **LARGEST FILES**, with hints (installer, VM disk, disk image, archive, …). Files you shouldn't delete by hand, such
+  as those in `/nix/store`, are listed without a command.
 - **NIX STORE** (when `/nix` exists): sleuth asks Nix what keeps each store path alive (read-only queries only) and
   works out how much each thing would free **on its own**:
   - garbage nothing references (`nix-store --gc`)
