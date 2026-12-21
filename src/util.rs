@@ -41,8 +41,21 @@ pub fn now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
+/// False for a missing mtime or a placeholder one. Nix sets every file to 1 second after the
+/// Unix epoch, and reproducible archives use 0 or early 1980 (the oldest date a zip can hold).
+/// These survive copying and unpacking, and say nothing about when a file was last touched.
+pub fn known_mtime(mtime: i64) -> bool {
+    const YEAR_1981: i64 = 347_155_200;
+    mtime >= YEAR_1981
+}
+
+/// "built 3d ago", or a plain statement that the date isn't known.
+pub fn dated(verb: &str, mtime: i64) -> String {
+    if known_mtime(mtime) { format!("{verb} {}", age(mtime)) } else { format!("{verb} at an unknown time") }
+}
+
 pub fn age(mtime: i64) -> String {
-    if mtime <= 0 {
+    if !known_mtime(mtime) {
         return "?".into();
     }
     let d = (now() - mtime).max(0) / 86400;

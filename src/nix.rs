@@ -352,7 +352,7 @@ pub fn analyze() -> Option<NixReport> {
         .into_iter()
         .enumerate()
         .map(|(i, g)| {
-            let times: Vec<i64> = g.links.iter().map(|l| link_mtime(l)).filter(|&t| t > 0).collect();
+            let times: Vec<i64> = g.links.iter().map(|l| link_mtime(l)).filter(|&t| known_mtime(t)).collect();
             let label = if g.kind == PinKind::OldGenerations { format!("{} ({})", g.label, g.links.len()) } else { g.label };
             Pin {
                 kind: g.kind,

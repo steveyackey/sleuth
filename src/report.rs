@@ -301,7 +301,7 @@ pub fn build(
             path: a.path.clone(),
             size: a.size,
             project_newest: a.project_newest,
-            stale: a.project_newest > 0 && a.project_newest < stale_cutoff,
+            stale: known_mtime(a.project_newest) && a.project_newest < stale_cutoff,
             command: a.kind.cmd(&shq(&a.path), &shq(parent)),
         });
     }
@@ -431,7 +431,7 @@ fn actions(suspects: &[Suspect], artifacts: &[ArtifactGroup], nix: Option<&NixRe
                 needs_sudo: false,
                 command: i.command.clone(),
                 stale: i.stale,
-                note: format!("project touched {}", age(i.project_newest)),
+                note: dated("project touched", i.project_newest),
             });
         }
     }
@@ -491,7 +491,7 @@ fn actions(suspects: &[Suspect], artifacts: &[ArtifactGroup], nix: Option<&NixRe
             command,
             needs_sudo: false,
             stale: false,
-            note: format!("modified {}", age(f.mtime)),
+            note: dated("modified", f.mtime),
         });
     }
     v.sort_by(|a, b| (a.safety, std::cmp::Reverse(a.bytes)).cmp(&(b.safety, std::cmp::Reverse(b.bytes))));
@@ -512,9 +512,9 @@ fn nix_section(o: &mut String, n: &NixReport) {
     for p in n.pins.iter().filter(|p| removable(p.kind) && p.unique_bytes >= 50_000_000) {
         let when = match p.kind {
             PinKind::OldGenerations => format!("made {} to {}. Deleting them removes those rollback points", age(p.oldest), age(p.newest)),
-            PinKind::BuildResult => format!("built {}", age(p.newest)),
-            PinKind::Direnv => format!("last refreshed {}", age(p.newest)),
-            _ => format!("created {}", age(p.newest)),
+            PinKind::BuildResult => dated("built", p.newest),
+            PinKind::Direnv => dated("last refreshed", p.newest),
+            _ => dated("created", p.newest),
         };
         let _ = writeln!(o, "  {} {:>8}  {}  {}", safety_tag(Safety::Review), bold(&human(p.unique_bytes)), p.label, dim(&when));
         if !p.command.is_empty() {
@@ -647,7 +647,7 @@ pub fn text(r: &Report, top: usize) -> String {
             };
             let _ = writeln!(o, "  {} {:>8}  {}  {}{}", safety_tag(g.safety), bold(&human(g.total)), bold(&g.label), dim(&format!("{} dirs", g.count)), stale);
             for i in g.items.iter().take(5) {
-                let when = format!("project touched {}", age(i.project_newest));
+                let when = dated("project touched", i.project_newest);
                 let _ = writeln!(o, "  {:6} {:>8}  {}  {}", "", human(i.size), tilde(&i.path), if i.stale { yellow(&when) } else { dim(&when) });
             }
             if g.items.len() > 5 {
@@ -778,7 +778,7 @@ pub fn script(r: &Report) -> String {
         let _ = writeln!(o, "\n# ===== [{}] {} · {} in {} dirs. {} =====", g.safety.label(), g.label, human(g.total), g.count, g.hint);
         for i in &g.items {
             let tag = if i.stale { "stale " } else { "" };
-            let _ = writeln!(o, "# {}{:>8}  project touched {}", tag, human(i.size), age(i.project_newest));
+            let _ = writeln!(o, "# {}{:>8}  {}", tag, human(i.size), dated("project touched", i.project_newest));
             let _ = writeln!(o, "# {}", i.command);
         }
     }
@@ -963,5 +963,35 @@ mod tests {
     fn a_large_git_history_still_suggests_git_gc() {
         let r = report_of(vec![], vec![artifact(ArtifactKind::GitRepo, "/home/u/code/scoot/.git")]);
         assert_eq!(r.actions[0].command, r#"git -C "/home/u/code/scoot" gc --prune=now"#);
+    }
+
+    /// Nix sets every mtime to 1; other tools use 0, or 1980 (the oldest date a zip can hold).
+    const PLACEHOLDERS: [i64; 4] = [0, 1, 86_400, 315_532_800];
+
+    #[test]
+    fn a_placeholder_mtime_is_neither_an_age_nor_stale() {
+        for mtime in PLACEHOLDERS {
+            let mut nm = artifact(ArtifactKind::NodeModules, "/srv/web/node_modules");
+            nm.project_newest = mtime;
+            let r = report_of(vec![BigFile { mtime, ..file("/srv/copied-from-store.bin") }], vec![nm]);
+
+            assert_eq!((r.artifacts[0].stale_count, r.artifacts[0].stale_bytes), (0, 0), "mtime {mtime}");
+            assert!(!r.artifacts[0].items[0].stale);
+            assert!(r.actions.iter().all(|a| !a.stale));
+            for (which, out) in outputs(&r) {
+                assert!(!out.contains("y ago"), "mtime {mtime}, {which}: {out}");
+                assert!(!out.contains("untouched"), "mtime {mtime}, {which}: {out}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_real_old_mtime_is_still_stale() {
+        let mut nm = artifact(ArtifactKind::NodeModules, "/srv/web/node_modules");
+        nm.project_newest = now() - 730 * 86400;
+        let r = report_of(vec![], vec![nm]);
+        assert_eq!(r.artifacts[0].stale_count, 1);
+        assert!(r.actions[0].stale);
+        assert_eq!(r.actions[0].note, "project touched 2.0y ago");
     }
 }

@@ -28,7 +28,7 @@ Prefer `--actions`. It's compact, line-oriented and already ranked. Each line lo
 | `safety` | `safe`: regenerates by itself. `review`: look first. Personal data never shows up as an action |
 | `command` | shell command; paths are double-quoted and use `$HOME` |
 | `needs_sudo` | the command runs sudo |
-| `stale` | artifacts only: the owning project has been idle for `--stale-days` (90) |
+| `stale` | artifacts only: the owning project has been idle for `--stale-days` (90). Never set when its dates are placeholders (Nix and some archives set them to 1970 or 1980) |
 | `note` | context, such as how a tip becomes permanent (NixOS: configuration.nix lines) |
 
 Rules for agents:
