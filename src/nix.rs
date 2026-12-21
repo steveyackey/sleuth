@@ -10,6 +10,14 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
+/// Where Nix keeps every package. Its contents are read-only and only Nix may remove them.
+pub const STORE: &str = "/nix/store";
+
+/// True for the store and anything in it: deleting there by hand breaks whatever uses it.
+pub fn in_store(p: &Path) -> bool {
+    pretty(p).starts_with(STORE)
+}
+
 #[derive(Serialize, Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PinKind {
     OldGenerations,
@@ -70,7 +78,7 @@ fn run(cmd: &str, args: &[&str]) -> Option<String> {
 }
 
 fn base(store_path: &str) -> Option<&str> {
-    store_path.strip_prefix("/nix/store/")?.split('/').next().filter(|s| !s.is_empty())
+    store_path.strip_prefix(STORE)?.strip_prefix('/')?.split('/').next().filter(|s| !s.is_empty())
 }
 
 fn link_mtime(p: &Path) -> i64 {
@@ -159,7 +167,7 @@ struct Group {
 }
 
 pub fn analyze() -> Option<NixReport> {
-    if !Path::new("/nix/store").is_dir() {
+    if !Path::new(STORE).is_dir() {
         return None;
     }
     let t = Instant::now();
@@ -167,12 +175,12 @@ pub fn analyze() -> Option<NixReport> {
 
     // 1. on-disk size of every store path (our own fast walker; /nix is its own volume)
     let store_scan = std::thread::spawn(|| {
-        let mut s = Scanner::new(Path::new("/nix/store"), true, 1).ok()?;
+        let mut s = Scanner::new(Path::new(STORE), true, 1).ok()?;
         s.prune_min = 0;
-        let r = s.run(Path::new("/nix/store"));
+        let r = s.run(Path::new(STORE));
         let sizes: HashMap<String, u64> =
             r.root.children.iter().map(|c| (c.name.to_string_lossy().into_owned(), c.size)).collect();
-        let count = std::fs::read_dir("/nix/store").map(|d| d.count()).unwrap_or(sizes.len());
+        let count = std::fs::read_dir(STORE).map(|d| d.count()).unwrap_or(sizes.len());
         Some((r.root.size, sizes, count))
     });
 
@@ -286,7 +294,7 @@ pub fn analyze() -> Option<NixReport> {
                 s.spawn(move || {
                     c.iter()
                         .map(|r| {
-                            let out = run("nix-store", &["-qR", &format!("/nix/store/{r}")]).unwrap_or_default();
+                            let out = run("nix-store", &["-qR", &format!("{STORE}/{r}")]).unwrap_or_default();
                             (r.clone(), out.lines().filter_map(base).map(String::from).collect::<Vec<_>>())
                         })
                         .collect::<Vec<_>>()
@@ -344,7 +352,7 @@ pub fn analyze() -> Option<NixReport> {
         .into_iter()
         .enumerate()
         .map(|(i, g)| {
-            let times: Vec<i64> = g.links.iter().map(|l| link_mtime(l)).filter(|&t| t > 0).collect();
+            let times: Vec<i64> = g.links.iter().map(|l| link_mtime(l)).filter(|&t| known_mtime(t)).collect();
             let label = if g.kind == PinKind::OldGenerations { format!("{} ({})", g.label, g.links.len()) } else { g.label };
             Pin {
                 kind: g.kind,

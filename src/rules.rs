@@ -2,6 +2,7 @@
 //! Nothing here deletes anything — commands are suggestions for the human.
 
 use serde::Serialize;
+use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -322,6 +323,39 @@ impl ArtifactKind {
             _ => 0,
         }
     }
+}
+
+/// True for data that belongs to a Git repository, where deleting one file can corrupt the lot.
+///
+/// Covers anything under a `.git` (submodules and linked worktrees live there too), and bare
+/// repositories, which have no `.git` in their path (`~/.cargo/git/db/*`, `site.git`).
+pub fn is_git_data(p: &Path) -> bool {
+    if p.components().any(|c| c.as_os_str() == ".git") || is_git_object(p) {
+        return true;
+    }
+    // Look for a repository above it, but not every file below one is Git's: worktrees are
+    // often checked out inside a bare clone.
+    p.ancestors().skip(1).any(|dir| {
+        let mut below = p.strip_prefix(dir).unwrap_or(p).components();
+        let first = below.next().map(|c| c.as_os_str().to_string_lossy());
+        let gits = below.next().is_none() || matches!(first.as_deref(), Some("objects" | "lfs" | "annex" | "modules"));
+        gits && dir.join("HEAD").is_file() && dir.join("objects").is_dir() && dir.join("refs").is_dir()
+    })
+}
+
+/// True for a pack or loose object by its place in an object store, whether or not the
+/// repository around it is readable: `objects/pack/pack-….pack`, `objects/be/42b1…`.
+fn is_git_object(p: &Path) -> bool {
+    let mut up = p.iter().rev().map(|c| c.to_string_lossy());
+    let (Some(name), Some(dir), Some(store)) = (up.next(), up.next(), up.next()) else { return false };
+    let hex = |s: &str| s.bytes().all(|b| b.is_ascii_hexdigit());
+    store == "objects"
+        && if dir == "pack" {
+            ["pack-", "tmp_", ".tmp-", "multi-pack-index"].iter().any(|s| name.starts_with(s))
+        } else {
+            // SHA-1 and SHA-256 names, less the two digits that name the folder
+            dir.len() == 2 && hex(&dir) && (matches!(name.len(), 38 | 62) && hex(&name) || name.starts_with("tmp_obj_"))
+        }
 }
 
 /// Hints for individual large files by extension.

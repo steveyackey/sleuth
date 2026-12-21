@@ -1,5 +1,5 @@
-use crate::rules::{file_hint, home_rules, ArtifactKind, Safety, APP_DATA_DIRS, BLOCKED_HINT, OPEN, SYSTEM_RULES, UNREADABLE_HINT, USERS_DIR};
-use crate::nix::{NixReport, PinKind};
+use crate::rules::{file_hint, home_rules, is_git_data, ArtifactKind, Safety, APP_DATA_DIRS, BLOCKED_HINT, OPEN, SYSTEM_RULES, UNREADABLE_HINT, USERS_DIR};
+use crate::nix::{self, NixReport, PinKind};
 use crate::scan::{Node, ScanResult, Stats};
 use crate::sys::{SystemFacts, Volume};
 use crate::util::*;
@@ -121,9 +121,14 @@ pub struct FileOut {
     pub size: u64,
     pub mtime: i64,
     pub hint: Option<String>,
+    /// How to delete it; None when it must not be deleted by hand (the hint says why).
+    #[serde(skip)]
+    pub command: Option<String>,
 }
 
 pub struct Opts {
+    /// The invoking user's home, where the home-relative rules apply.
+    pub home: PathBuf,
     pub depth: usize,
     pub min_pct: f64,
     pub top: usize,
@@ -163,6 +168,17 @@ fn union_size(mut items: Vec<(PathBuf, u64)>) -> u64 {
     total
 }
 
+/// Why a file must not be deleted by hand, if so. Such files are listed, but never get a command.
+fn hands_off(p: &Path) -> Option<&'static str> {
+    if nix::in_store(p) {
+        return Some("managed by Nix, don't delete by hand; nix-store --gc frees it once nothing uses it");
+    }
+    if is_git_data(p) {
+        return Some("Git repository data, deleting it corrupts the repository; git gc there may shrink it");
+    }
+    None
+}
+
 fn top_children(n: &Node, min: u64, k: usize) -> Vec<(String, u64)> {
     n.children.iter().filter(|c| c.size >= min).take(k).map(|c| (c.name.to_string_lossy().into_owned(), c.size)).collect()
 }
@@ -179,7 +195,7 @@ pub fn build(
     let Stats { files, dirs, seconds, denied: unreadable, denied_paths: unreadable_examples, blocked, blocked_paths: blocked_examples, skipped_mounts } = stats;
     let total = res.root.size;
     let min_tree = ((total as f64) * o.min_pct / 100.0) as u64;
-    let home = home().unwrap_or_default();
+    let home = &o.home;
 
     // --- known locations
     let mut suspects: Vec<Suspect> = Vec::new();
@@ -230,7 +246,7 @@ pub fn build(
     if let Some(users) = res.root.find(root, &in_scan_ns(root, Path::new(USERS_DIR))) {
         for c in users.children.iter().filter(|c| c.size >= 1_000_000_000) {
             let p = in_scan_ns(root, &Path::new(USERS_DIR).join(&c.name));
-            if pretty(&p) == home || ["Shared", "linuxbrew", "lost+found"].iter().any(|n| c.name == *n) {
+            if pretty(&p) == *home || ["Shared", "linuxbrew", "lost+found"].iter().any(|n| c.name == *n) {
                 continue;
             }
             suspects.push(Suspect {
@@ -245,6 +261,7 @@ pub fn build(
             });
         }
     }
+    suspects.retain(|s| !nix::in_store(&s.path));
     // subtract nested suspects so nothing is double counted
     let paths: Vec<(PathBuf, u64)> = suspects.iter().map(|s| (s.path.clone(), s.size)).collect();
     for s in suspects.iter_mut() {
@@ -267,6 +284,14 @@ pub fn build(
         if a.size < a.kind.min_size() || a.size < 1_000_000 {
             continue;
         }
+        // Part of a package, not a project; the Nix section covers the store.
+        if nix::in_store(&a.path) {
+            continue;
+        }
+        // A submodule's repository can be named node_modules; only .git itself has a safe command (git gc).
+        if a.kind != ArtifactKind::GitRepo && is_git_data(&a.path) {
+            continue;
+        }
         // Already covered by a suspect (e.g. venvs inside the uv cache, node_modules in ~/.npm/_npx).
         if suspects.iter().any(|s| a.path.starts_with(&s.path)) || a.path.starts_with(in_scan_ns(root, &home.join(".npm"))) {
             continue;
@@ -276,7 +301,7 @@ pub fn build(
             path: a.path.clone(),
             size: a.size,
             project_newest: a.project_newest,
-            stale: a.project_newest > 0 && a.project_newest < stale_cutoff,
+            stale: known_mtime(a.project_newest) && a.project_newest < stale_cutoff,
             command: a.kind.cmd(&shq(&a.path), &shq(parent)),
         });
     }
@@ -316,11 +341,15 @@ pub fn build(
         .largest_files
         .iter()
         .take(o.top)
-        .map(|f| FileOut {
-            hint: file_hint(&f.path.file_name().unwrap_or_default().to_string_lossy()).map(String::from),
-            path: f.path.clone(),
-            size: f.size,
-            mtime: f.mtime,
+        .map(|f| {
+            let keep = hands_off(&f.path);
+            FileOut {
+                hint: keep.or_else(|| file_hint(&f.path.file_name().unwrap_or_default().to_string_lossy())).map(String::from),
+                path: f.path.clone(),
+                size: f.size,
+                mtime: f.mtime,
+                command: keep.is_none().then(|| format!("rm {}", shq(&f.path))),
+            }
         })
         .collect();
 
@@ -402,7 +431,7 @@ fn actions(suspects: &[Suspect], artifacts: &[ArtifactGroup], nix: Option<&NixRe
                 needs_sudo: false,
                 command: i.command.clone(),
                 stale: i.stale,
-                note: format!("project touched {}", age(i.project_newest)),
+                note: dated("project touched", i.project_newest),
             });
         }
     }
@@ -412,7 +441,7 @@ fn actions(suspects: &[Suspect], artifacts: &[ArtifactGroup], nix: Option<&NixRe
                 id: "nix-garbage".into(),
                 kind: "nix-garbage",
                 label: format!("Nix garbage ({} paths nothing references)", n.dead_paths),
-                path: Some("/nix/store".into()),
+                path: Some(nix::STORE.into()),
                 bytes: n.dead_bytes,
                 safety: Safety::Safe,
                 command: "nix-store --gc".into(),
@@ -451,6 +480,7 @@ fn actions(suspects: &[Suspect], artifacts: &[ArtifactGroup], nix: Option<&NixRe
         }
     }
     for f in files.iter().filter(|f| f.size >= min) {
+        let Some(command) = f.command.clone() else { continue };
         v.push(Action {
             id: format!("large-file:{}", pretty(&f.path).display()),
             kind: "large-file",
@@ -458,10 +488,10 @@ fn actions(suspects: &[Suspect], artifacts: &[ArtifactGroup], nix: Option<&NixRe
             path: Some(pretty(&f.path)),
             bytes: f.size,
             safety: Safety::Review,
-            command: format!("rm {}", shq(&f.path)),
+            command,
             needs_sudo: false,
             stale: false,
-            note: format!("modified {}", age(f.mtime)),
+            note: dated("modified", f.mtime),
         });
     }
     v.sort_by(|a, b| (a.safety, std::cmp::Reverse(a.bytes)).cmp(&(b.safety, std::cmp::Reverse(b.bytes))));
@@ -482,9 +512,9 @@ fn nix_section(o: &mut String, n: &NixReport) {
     for p in n.pins.iter().filter(|p| removable(p.kind) && p.unique_bytes >= 50_000_000) {
         let when = match p.kind {
             PinKind::OldGenerations => format!("made {} to {}. Deleting them removes those rollback points", age(p.oldest), age(p.newest)),
-            PinKind::BuildResult => format!("built {}", age(p.newest)),
-            PinKind::Direnv => format!("last refreshed {}", age(p.newest)),
-            _ => format!("created {}", age(p.newest)),
+            PinKind::BuildResult => dated("built", p.newest),
+            PinKind::Direnv => dated("last refreshed", p.newest),
+            _ => dated("created", p.newest),
         };
         let _ = writeln!(o, "  {} {:>8}  {}  {}", safety_tag(Safety::Review), bold(&human(p.unique_bytes)), p.label, dim(&when));
         if !p.command.is_empty() {
@@ -617,7 +647,7 @@ pub fn text(r: &Report, top: usize) -> String {
             };
             let _ = writeln!(o, "  {} {:>8}  {}  {}{}", safety_tag(g.safety), bold(&human(g.total)), bold(&g.label), dim(&format!("{} dirs", g.count)), stale);
             for i in g.items.iter().take(5) {
-                let when = format!("project touched {}", age(i.project_newest));
+                let when = dated("project touched", i.project_newest);
                 let _ = writeln!(o, "  {:6} {:>8}  {}  {}", "", human(i.size), tilde(&i.path), if i.stale { yellow(&when) } else { dim(&when) });
             }
             if g.items.len() > 5 {
@@ -724,53 +754,279 @@ fn group(n: u64) -> String {
     out
 }
 
+/// Write `text` as comments, whatever it holds: paths can contain newlines, and every line of
+/// them must stay commented out.
+fn comment(o: &mut String, text: &str) {
+    for line in text.split(['\n', '\r']) {
+        let _ = writeln!(o, "# {line}");
+    }
+}
+
 /// A cleanup script where every action is commented out. You uncomment what you want.
 pub fn script(r: &Report) -> String {
     let mut o = String::new();
     let _ = writeln!(o, "#!/usr/bin/env bash");
-    let _ = writeln!(o, "# Generated by sleuth for {} ({} scanned)", r.root.display(), human(r.scanned_bytes));
-    let _ = writeln!(o, "# Every action is COMMENTED OUT. Read each one, uncomment the lines you want, then run:");
-    let _ = writeln!(o, "#   bash {}", "<this file>");
-    let _ = writeln!(o, "# SAFE = regenerates automatically · REVIEW = look first · YOURS = personal data\n");
+    comment(&mut o, &format!("Generated by sleuth for {} ({} scanned)", r.root.display(), human(r.scanned_bytes)));
+    comment(&mut o, "Every action is COMMENTED OUT. Read each one, uncomment the lines you want, then run:");
+    comment(&mut o, "  bash <this file>");
+    comment(&mut o, "SAFE = regenerates automatically · REVIEW = look first · YOURS = personal data");
+    o.push('\n');
     let _ = writeln!(o, "set -euo pipefail\n");
-    let _ = writeln!(o, "# ===== Suspects =====");
+    comment(&mut o, "===== Suspects =====");
     for s in &r.suspects {
         if s.command.is_empty() {
             continue;
         }
-        let _ = writeln!(o, "\n# [{}] {} · {}  ({})", s.safety.label(), human(s.size), s.label, s.path.display());
+        o.push('\n');
+        comment(&mut o, &format!("[{}] {} · {}  ({})", s.safety.label(), human(s.size), s.label, s.path.display()));
         if !s.note.is_empty() {
-            let _ = writeln!(o, "#   {}", s.note);
+            comment(&mut o, &format!("  {}", s.note));
         }
-        let _ = writeln!(o, "# {}", s.command);
+        comment(&mut o, &s.command);
     }
     for g in &r.artifacts {
-        let _ = writeln!(o, "\n# ===== [{}] {} · {} in {} dirs. {} =====", g.safety.label(), g.label, human(g.total), g.count, g.hint);
+        o.push('\n');
+        comment(&mut o, &format!("===== [{}] {} · {} in {} dirs. {} =====", g.safety.label(), g.label, human(g.total), g.count, g.hint));
         for i in &g.items {
             let tag = if i.stale { "stale " } else { "" };
-            let _ = writeln!(o, "# {}{:>8}  project touched {}", tag, human(i.size), age(i.project_newest));
-            let _ = writeln!(o, "# {}", i.command);
+            comment(&mut o, &format!("{}{:>8}  {}", tag, human(i.size), dated("project touched", i.project_newest)));
+            comment(&mut o, &i.command);
         }
     }
     if let Some(n) = &r.nix {
-        let _ = writeln!(o, "\n# ===== Nix store ({} on disk) =====", human(n.store_bytes));
-        let _ = writeln!(o, "\n# [SAFE] {} · garbage nothing references", human(n.dead_bytes));
-        let _ = writeln!(o, "# nix-store --gc");
+        o.push('\n');
+        comment(&mut o, &format!("===== Nix store ({} on disk) =====", human(n.store_bytes)));
+        o.push('\n');
+        comment(&mut o, &format!("[SAFE] {} · garbage nothing references", human(n.dead_bytes)));
+        comment(&mut o, "nix-store --gc");
         for p in n.pins.iter().filter(|p| removable(p.kind) && !p.command.is_empty()) {
-            let _ = writeln!(o, "\n# [REVIEW] {} freed on its own · {}", human(p.unique_bytes), p.label);
-            let _ = writeln!(o, "# {}", p.command);
+            o.push('\n');
+            comment(&mut o, &format!("[REVIEW] {} freed on its own · {}", human(p.unique_bytes), p.label));
+            comment(&mut o, &p.command);
         }
         for t in &n.tips {
-            let _ = writeln!(o, "\n# [TIP] {}", t.problem);
+            o.push('\n');
+            comment(&mut o, &format!("[TIP] {}", t.problem));
             for f in &t.fix {
-                let _ = writeln!(o, "# {f}");
+                comment(&mut o, f);
             }
         }
     }
-    let _ = writeln!(o, "\n# ===== Largest files =====");
+    o.push('\n');
+    comment(&mut o, "===== Largest files =====");
     for f in &r.largest_files {
-        let _ = writeln!(o, "# {:>8}  {}{}", human(f.size), age(f.mtime), f.hint.as_deref().map(|h| format!(" · {h}")).unwrap_or_default());
-        let _ = writeln!(o, "# rm {}", shq(&f.path));
+        comment(&mut o, &format!("{:>8}  {}{}", human(f.size), age(f.mtime), f.hint.as_deref().map(|h| format!(" · {h}")).unwrap_or_default()));
+        match &f.command {
+            Some(c) => comment(&mut o, c),
+            None => comment(&mut o, &format!("  leave alone: {:?}", pretty(&f.path))),
+        }
     }
     o
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scan::{Artifact, BigFile};
+
+    const MB: u64 = 1_000_000;
+
+    fn file(path: impl Into<PathBuf>) -> BigFile {
+        BigFile { path: path.into(), size: 500 * MB, mtime: now() - 5 * 86400 }
+    }
+
+    fn artifact(kind: ArtifactKind, path: &str) -> Artifact {
+        Artifact { kind, path: path.into(), size: 2000 * MB, project_newest: now() - 5 * 86400 }
+    }
+
+    fn report(root: Node, home: &str, largest_files: Vec<BigFile>, artifacts: Vec<Artifact>) -> Report {
+        let root_path = PathBuf::from(&root.name);
+        let stats = Stats {
+            files: 0, dirs: 0, seconds: 0.0, denied: 0, denied_paths: vec![], blocked: 0, blocked_paths: vec![], skipped_mounts: vec![],
+        };
+        let opts = Opts { home: home.into(), depth: 3, min_pct: 1.0, top: 50, stale_days: 90, min_suspect: 100 * MB };
+        build(&ScanResult { root, largest_files, artifacts }, &root_path, stats, None, None, None, &opts)
+    }
+
+    fn report_of(largest_files: Vec<BigFile>, artifacts: Vec<Artifact>) -> Report {
+        report(Node::stub("/", 9000 * MB, vec![]), "/home/u", largest_files, artifacts)
+    }
+
+    /// Everything sleuth can print for a report: --actions, --json, --script and the terminal text.
+    fn outputs(r: &Report) -> Vec<(&'static str, String)> {
+        let actions: Vec<String> = r.actions.iter().map(|a| serde_json::to_string(a).unwrap()).collect();
+        vec![
+            ("--actions", actions.join("\n")),
+            ("--json", serde_json::to_string_pretty(r).unwrap()),
+            ("--script", script(r)),
+            ("text", text(r, 50)),
+        ]
+    }
+
+    /// Lines in any output that suggest a command on `path`. Every such command quotes the path.
+    fn commands_on(r: &Report, path: &str) -> Vec<String> {
+        outputs(r)
+            .into_iter()
+            .flat_map(|(which, out)| out.lines().map(|l| format!("{which}: {l}")).collect::<Vec<_>>())
+            .filter(|l| {
+                let l = l.replace(r#"\""#, "\"");
+                ["rm", "rm -rf", "--manifest-path", "git -C"].iter().any(|c| l.contains(&format!("{c} \"{path}")))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn nothing_suggests_deleting_from_the_nix_store() {
+        use ArtifactKind::*;
+        let kinds = [NodeModules, RustTarget, PythonVenv, GradleBuild, DotnetBuild, CocoaPods, JsBuildCache, Terraform, GitRepo];
+        let artifacts = kinds.iter().map(|&k| artifact(k, &format!("/nix/store/abc-pkg-1.0/{k:?}"))).collect();
+        let r = report_of(vec![file("/nix/store/abc-pkg-1.0/bin/big")], artifacts);
+
+        assert_eq!(commands_on(&r, "/nix/store/"), Vec::<String>::new());
+        assert!(r.artifacts.is_empty(), "store paths are not project leftovers");
+        assert_eq!((r.reclaimable_safe, r.reclaimable_review), (0, 0));
+        // The file is still shown, with the reason there is no command for it.
+        assert_eq!(r.largest_files.len(), 1);
+        assert!(r.largest_files[0].hint.as_deref().unwrap_or("").contains("Nix"), "{:?}", r.largest_files[0].hint);
+    }
+
+    #[test]
+    fn a_suspect_in_the_nix_store_is_not_suggested() {
+        let caches = Node::stub(".gradle", 800 * MB, vec![Node::stub("caches", 800 * MB, vec![])]);
+        let r = report(Node::stub("/nix/store/abc-home", 800 * MB, vec![caches]), "/nix/store/abc-home", vec![], vec![]);
+        assert_eq!(commands_on(&r, "/nix/store/"), Vec::<String>::new());
+        assert!(r.suspects.is_empty());
+        assert_eq!(r.reclaimable_safe, 0);
+    }
+
+    #[test]
+    fn paths_outside_the_nix_store_still_get_commands() {
+        let caches = Node::stub(".gradle", 800 * MB, vec![Node::stub("caches", 800 * MB, vec![])]);
+        let home = Node::stub("/srv/u", 800 * MB, vec![caches]);
+        let r = report(home, "/srv/u", vec![file("/nix/storefront/big")], vec![artifact(ArtifactKind::NodeModules, "/srv/web/node_modules")]);
+        let cmds: Vec<&str> = r.actions.iter().map(|a| a.command.as_str()).collect();
+        for want in [r#"rm -rf "/srv/u/.gradle/caches""#, r#"rm -rf "/srv/web/node_modules""#, r#"rm "/nix/storefront/big""#] {
+            assert!(cmds.contains(&want), "missing {want} in {cmds:?}");
+        }
+        assert_eq!(r.reclaimable_safe, 2800 * MB);
+    }
+
+    #[test]
+    fn git_data_is_listed_but_never_deleted() {
+        let sha = "be42b1b0f8eac85657952ee35ba6b3a3be31e4d1";
+        let paths = [
+            // ordinary repository, submodule, LFS
+            format!("/home/u/code/scoot/.git/objects/pack/pack-{sha}.pack"),
+            format!("/home/u/code/scoot/.git/modules/lib/objects/pack/pack-{sha}.idx"),
+            format!("/home/u/code/scoot/.git/lfs/objects/be/42/{sha}"),
+            // bare: no .git anywhere in the path
+            format!("/home/u/.cargo/git/db/rune-c9b805e9ed8a3730/objects/pack/pack-{sha}.pack"),
+            format!("/srv/git/site.git/objects/{}/{}", &sha[..2], &sha[2..]),
+            "/srv/git/site.git/objects/pack/tmp_pack_x1Y2z3".into(),
+        ];
+        let r = report_of(paths.iter().map(file).collect(), vec![]);
+        for (p, f) in paths.iter().zip(&r.largest_files) {
+            assert_eq!(commands_on(&r, p), Vec::<String>::new());
+            assert!(f.hint.as_deref().unwrap_or("").contains("Git"), "{p}: {:?}", f.hint);
+        }
+        assert_eq!(r.largest_files.len(), paths.len());
+        assert!(r.actions.is_empty());
+    }
+
+    #[test]
+    fn a_bare_repository_is_recognised_by_its_contents() {
+        let dir = std::env::temp_dir().join(format!("sleuth-test-bare-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for d in ["objects", "refs"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        std::fs::write(dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+
+        let owned = [dir.join("packed-refs"), dir.join("lfs/objects/be/42/be42")];
+        // git worktree add main, run inside a bare clone, puts an ordinary checkout there.
+        let checkout = dir.join("main/video.mov");
+        let modules = dir.join("main/node_modules");
+        let files = owned.iter().chain([&checkout]).map(file).collect();
+        let r = report_of(files, vec![artifact(ArtifactKind::NodeModules, modules.to_str().unwrap())]);
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        for p in &owned {
+            assert_eq!(commands_on(&r, p.to_str().unwrap()), Vec::<String>::new());
+        }
+        assert!(!commands_on(&r, checkout.to_str().unwrap()).is_empty());
+        assert!(!commands_on(&r, modules.to_str().unwrap()).is_empty());
+    }
+
+    #[test]
+    fn a_submodule_named_like_an_artifact_is_not_a_leftover() {
+        // Its repository lives in .git/modules/<path>; seen when scanning from inside .git.
+        let p = "/home/u/web/.git/modules/node_modules";
+        let r = report_of(vec![], vec![artifact(ArtifactKind::NodeModules, p)]);
+        assert_eq!(commands_on(&r, p), Vec::<String>::new());
+        assert_eq!(r.reclaimable_safe, 0);
+    }
+
+    #[test]
+    fn files_that_only_look_a_bit_like_git_data_still_get_a_command() {
+        let paths = ["/home/u/pack-1.pack", "/home/u/game/objects/pack/scene.bin", "/home/u/game/objects/ab/mesh.bin", "/home/u/x.git.tar"];
+        let r = report_of(paths.iter().map(|p| file(*p)).collect(), vec![]);
+        for p in paths {
+            assert!(!commands_on(&r, p).is_empty(), "{p}");
+        }
+    }
+
+    #[test]
+    fn a_large_git_history_still_suggests_git_gc() {
+        let r = report_of(vec![], vec![artifact(ArtifactKind::GitRepo, "/home/u/code/scoot/.git")]);
+        assert_eq!(r.actions[0].command, r#"git -C "/home/u/code/scoot" gc --prune=now"#);
+    }
+
+    /// A path can hold a newline, and what follows it must not become a live line of the script.
+    #[test]
+    fn a_newline_in_a_path_never_leaves_the_scripts_comments() {
+        let evil = "x\nrm -rf /\n";
+        let home = format!("/srv/{evil}home");
+        let caches = Node::stub(".gradle", 800 * MB, vec![Node::stub("caches", 800 * MB, vec![])]);
+        let modules = format!("/srv/{evil}web/node_modules");
+        let files = vec![file(format!("/srv/{evil}big.iso")), file(format!("/srv/{evil}site/.git/objects/pack/pack-1.pack"))];
+        let r = report(Node::stub(&home, 800 * MB, vec![caches]), &home, files, vec![artifact(ArtifactKind::NodeModules, &modules)]);
+        assert_eq!((r.suspects.len(), r.artifacts.len(), r.largest_files.len()), (1, 1, 2));
+
+        let script = script(&r);
+        let live: Vec<&str> = script.lines().filter(|l| !l.is_empty() && !l.starts_with('#')).collect();
+        assert_eq!(live, ["set -euo pipefail"]);
+        for a in &r.actions {
+            assert!(!a.command.contains('\n'), "a command is one line: {:?}", a.command);
+        }
+    }
+
+    /// Nix sets every mtime to 1; other tools use 0, or 1980 (the oldest date a zip can hold).
+    const PLACEHOLDERS: [i64; 4] = [0, 1, 86_400, 315_532_800];
+
+    #[test]
+    fn a_placeholder_mtime_is_neither_an_age_nor_stale() {
+        for mtime in PLACEHOLDERS {
+            let mut nm = artifact(ArtifactKind::NodeModules, "/srv/web/node_modules");
+            nm.project_newest = mtime;
+            let r = report_of(vec![BigFile { mtime, ..file("/srv/copied-from-store.bin") }], vec![nm]);
+
+            assert_eq!((r.artifacts[0].stale_count, r.artifacts[0].stale_bytes), (0, 0), "mtime {mtime}");
+            assert!(!r.artifacts[0].items[0].stale);
+            assert!(r.actions.iter().all(|a| !a.stale));
+            for (which, out) in outputs(&r) {
+                assert!(!out.contains("y ago"), "mtime {mtime}, {which}: {out}");
+                assert!(!out.contains("untouched"), "mtime {mtime}, {which}: {out}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_real_old_mtime_is_still_stale() {
+        let mut nm = artifact(ArtifactKind::NodeModules, "/srv/web/node_modules");
+        nm.project_newest = now() - 730 * 86400;
+        let r = report_of(vec![], vec![nm]);
+        assert_eq!(r.artifacts[0].stale_count, 1);
+        assert!(r.actions[0].stale);
+        assert_eq!(r.actions[0].note, "project touched 2.0y ago");
+    }
 }

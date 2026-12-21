@@ -952,6 +952,12 @@ fn slow_list(path: &Path, out: &mut Vec<Entry>) -> io::Result<()> {
 }
 
 impl Node {
+    /// A hand-made node, for reports about places a test can't create.
+    #[cfg(test)]
+    pub fn stub(name: &str, size: u64, children: Vec<Node>) -> Node {
+        Node { name: name.into(), size, files: 1, newest: 0, children, is_venv: false }
+    }
+
     /// Find the node for an absolute path below this (root) node.
     pub fn find(&self, root_path: &Path, target: &Path) -> Option<&Node> {
         let rel = target.strip_prefix(root_path).ok()?;

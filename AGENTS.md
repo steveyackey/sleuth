@@ -28,12 +28,14 @@ Prefer `--actions`. It's compact, line-oriented and already ranked. Each line lo
 | `safety` | `safe`: regenerates by itself. `review`: look first. Personal data never shows up as an action |
 | `command` | shell command; paths are double-quoted and use `$HOME` |
 | `needs_sudo` | the command runs sudo |
-| `stale` | artifacts only: the owning project has been idle for `--stale-days` (90) |
+| `stale` | artifacts only: the owning project has been idle for `--stale-days` (90). Never set when its dates are placeholders (Nix and some archives set them to 1970 or 1980) |
 | `note` | context, such as how a tip becomes permanent (NixOS: configuration.nix lines) |
 
 Rules for agents:
 - **Don't run `review` commands without the user's go-ahead.** `safe` ones only cost a re-download or a rebuild,
   but still say what you're about to clear and how big it is.
+- Not every big file is deletable. `--json` `.largest_files` also lists files that must not be removed by hand, such as
+  Git packs and anything in `/nix/store`; they have a `hint` and no action. Don't write your own `rm` for them.
 - Drill in with `sleuth <tree node .path>`. Every node in `--json` `.tree` has an absolute `path`.
 - Speed: `sleuth <big dir> --bench --json` times several thread counts and returns `recommended_threads`.
   `-j N` or `SLEUTH_THREADS=N` applies it. Defaults are 4 on macOS and at least 16 on Linux.

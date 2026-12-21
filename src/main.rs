@@ -291,6 +291,7 @@ fn main() {
 
     let stats = scanner.stats(secs);
     let opts = report::Opts {
+        home: util::home().unwrap_or_default(),
         depth: args.depth,
         min_pct: args.min_pct,
         top: args.top,

@@ -41,8 +41,21 @@ pub fn now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
+/// False for a missing mtime or a placeholder one. Nix sets every file to 1 second after the
+/// Unix epoch, and reproducible archives use 0 or early 1980 (the oldest date a zip can hold).
+/// These survive copying and unpacking, and say nothing about when a file was last touched.
+pub fn known_mtime(mtime: i64) -> bool {
+    const YEAR_1981: i64 = 347_155_200;
+    mtime >= YEAR_1981
+}
+
+/// "built 3d ago", or a plain statement that the date isn't known.
+pub fn dated(verb: &str, mtime: i64) -> String {
+    if known_mtime(mtime) { format!("{verb} {}", age(mtime)) } else { format!("{verb} at an unknown time") }
+}
+
 pub fn age(mtime: i64) -> String {
-    if mtime <= 0 {
+    if !known_mtime(mtime) {
         return "?".into();
     }
     let d = (now() - mtime).max(0) / 86400;
@@ -103,10 +116,19 @@ pub fn tilde(p: &Path) -> String {
     p.display().to_string()
 }
 
-/// Shell-safe double-quoted path, using "$HOME/…" for readability.
+/// Shell-safe double-quoted path, using "$HOME/…" for readability. Always one line: control
+/// characters step outside the quotes as $'\x0a', which bash and zsh both read.
 pub fn shq(p: &Path) -> String {
     fn esc(s: &str) -> String {
-        s.chars().flat_map(|c| match c { '"' | '\\' | '$' | '\x60' => vec!['\\', c], _ => vec![c] }).collect()
+        let mut out = String::new();
+        for c in s.chars() {
+            match c {
+                '"' | '\\' | '$' | '\x60' => out.extend(['\\', c]),
+                c if c.is_ascii_control() => out.push_str(&format!("\"$'\\x{:02x}'\"", c as u32)),
+                c => out.push(c),
+            }
+        }
+        out
     }
     let p = &pretty(p);
     if let Some(h) = home() {
@@ -130,4 +152,19 @@ pub fn bar(frac: f64, width: usize) -> String {
     let len = full + usize::from(part > 0 && full < width);
     s.push_str(&" ".repeat(width.saturating_sub(len)));
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_quoted_path_is_one_line_that_bash_reads_back_unchanged() {
+        for p in ["/srv/plain", "/srv/a b", "/srv/new\nline\r\t\x1b[31m0a", r#"/srv/$HOME `id` "q" \ 'x' !"#] {
+            let quoted = shq(Path::new(p));
+            assert!(!quoted.contains(|c: char| c.is_control()), "{quoted:?}");
+            let out = std::process::Command::new("bash").args(["-c", &format!("printf %s {quoted}")]).output().unwrap();
+            assert_eq!(String::from_utf8(out.stdout).unwrap(), p, "{quoted}");
+        }
+    }
 }
