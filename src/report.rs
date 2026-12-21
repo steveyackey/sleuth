@@ -1,4 +1,4 @@
-use crate::rules::{file_hint, home_rules, ArtifactKind, Safety, APP_DATA_DIRS, BLOCKED_HINT, OPEN, SYSTEM_RULES, UNREADABLE_HINT, USERS_DIR};
+use crate::rules::{file_hint, home_rules, is_git_data, ArtifactKind, Safety, APP_DATA_DIRS, BLOCKED_HINT, OPEN, SYSTEM_RULES, UNREADABLE_HINT, USERS_DIR};
 use crate::nix::{self, NixReport, PinKind};
 use crate::scan::{Node, ScanResult, Stats};
 use crate::sys::{SystemFacts, Volume};
@@ -173,6 +173,9 @@ fn hands_off(p: &Path) -> Option<&'static str> {
     if nix::in_store(p) {
         return Some("managed by Nix, don't delete by hand; nix-store --gc frees it once nothing uses it");
     }
+    if is_git_data(p) {
+        return Some("Git repository data, deleting it corrupts the repository; git gc there may shrink it");
+    }
     None
 }
 
@@ -283,6 +286,10 @@ pub fn build(
         }
         // Part of a package, not a project; the Nix section covers the store.
         if nix::in_store(&a.path) {
+            continue;
+        }
+        // A submodule's repository can be named node_modules; only .git itself has a safe command (git gc).
+        if a.kind != ArtifactKind::GitRepo && is_git_data(&a.path) {
             continue;
         }
         // Already covered by a suspect (e.g. venvs inside the uv cache, node_modules in ~/.npm/_npx).
@@ -886,5 +893,75 @@ mod tests {
             assert!(cmds.contains(&want), "missing {want} in {cmds:?}");
         }
         assert_eq!(r.reclaimable_safe, 2800 * MB);
+    }
+
+    #[test]
+    fn git_data_is_listed_but_never_deleted() {
+        let sha = "be42b1b0f8eac85657952ee35ba6b3a3be31e4d1";
+        let paths = [
+            // ordinary repository, submodule, LFS
+            format!("/home/u/code/scoot/.git/objects/pack/pack-{sha}.pack"),
+            format!("/home/u/code/scoot/.git/modules/lib/objects/pack/pack-{sha}.idx"),
+            format!("/home/u/code/scoot/.git/lfs/objects/be/42/{sha}"),
+            // bare: no .git anywhere in the path
+            format!("/home/u/.cargo/git/db/rune-c9b805e9ed8a3730/objects/pack/pack-{sha}.pack"),
+            format!("/srv/git/site.git/objects/{}/{}", &sha[..2], &sha[2..]),
+            "/srv/git/site.git/objects/pack/tmp_pack_x1Y2z3".into(),
+        ];
+        let r = report_of(paths.iter().map(file).collect(), vec![]);
+        for (p, f) in paths.iter().zip(&r.largest_files) {
+            assert_eq!(commands_on(&r, p), Vec::<String>::new());
+            assert!(f.hint.as_deref().unwrap_or("").contains("Git"), "{p}: {:?}", f.hint);
+        }
+        assert_eq!(r.largest_files.len(), paths.len());
+        assert!(r.actions.is_empty());
+    }
+
+    #[test]
+    fn a_bare_repository_is_recognised_by_its_contents() {
+        let dir = std::env::temp_dir().join(format!("sleuth-test-bare-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for d in ["objects", "refs"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        std::fs::write(dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+
+        let owned = [dir.join("packed-refs"), dir.join("lfs/objects/be/42/be42")];
+        // git worktree add main, run inside a bare clone, puts an ordinary checkout there.
+        let checkout = dir.join("main/video.mov");
+        let modules = dir.join("main/node_modules");
+        let files = owned.iter().chain([&checkout]).map(file).collect();
+        let r = report_of(files, vec![artifact(ArtifactKind::NodeModules, modules.to_str().unwrap())]);
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        for p in &owned {
+            assert_eq!(commands_on(&r, p.to_str().unwrap()), Vec::<String>::new());
+        }
+        assert!(!commands_on(&r, checkout.to_str().unwrap()).is_empty());
+        assert!(!commands_on(&r, modules.to_str().unwrap()).is_empty());
+    }
+
+    #[test]
+    fn a_submodule_named_like_an_artifact_is_not_a_leftover() {
+        // Its repository lives in .git/modules/<path>; seen when scanning from inside .git.
+        let p = "/home/u/web/.git/modules/node_modules";
+        let r = report_of(vec![], vec![artifact(ArtifactKind::NodeModules, p)]);
+        assert_eq!(commands_on(&r, p), Vec::<String>::new());
+        assert_eq!(r.reclaimable_safe, 0);
+    }
+
+    #[test]
+    fn files_that_only_look_a_bit_like_git_data_still_get_a_command() {
+        let paths = ["/home/u/pack-1.pack", "/home/u/game/objects/pack/scene.bin", "/home/u/game/objects/ab/mesh.bin", "/home/u/x.git.tar"];
+        let r = report_of(paths.iter().map(|p| file(*p)).collect(), vec![]);
+        for p in paths {
+            assert!(!commands_on(&r, p).is_empty(), "{p}");
+        }
+    }
+
+    #[test]
+    fn a_large_git_history_still_suggests_git_gc() {
+        let r = report_of(vec![], vec![artifact(ArtifactKind::GitRepo, "/home/u/code/scoot/.git")]);
+        assert_eq!(r.actions[0].command, r#"git -C "/home/u/code/scoot" gc --prune=now"#);
     }
 }

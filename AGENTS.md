@@ -35,7 +35,7 @@ Rules for agents:
 - **Don't run `review` commands without the user's go-ahead.** `safe` ones only cost a re-download or a rebuild,
   but still say what you're about to clear and how big it is.
 - Not every big file is deletable. `--json` `.largest_files` also lists files that must not be removed by hand, such as
-  anything in `/nix/store`; they have a `hint` and no action. Don't write your own `rm` for them.
+  Git packs and anything in `/nix/store`; they have a `hint` and no action. Don't write your own `rm` for them.
 - Drill in with `sleuth <tree node .path>`. Every node in `--json` `.tree` has an absolute `path`.
 - Speed: `sleuth <big dir> --bench --json` times several thread counts and returns `recommended_threads`.
   `-j N` or `SLEUTH_THREADS=N` applies it. Defaults are 4 on macOS and at least 16 on Linux.
