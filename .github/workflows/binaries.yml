@@ -20,41 +20,45 @@ permissions:
 
 jobs:
   build:
-    name: Build (${{ matrix.target }})
+    name: Build (${{ matrix.name }})
     strategy:
       fail-fast: false
       matrix:
         include:
           # Linux binaries are static (musl): they run on any distro, NixOS included.
           # Blood's Linux wrapper needs unprivileged user namespaces, which Ubuntu 24.04 restricts.
-          - { os: ubuntu-22.04, target: x86_64-unknown-linux-musl }
-          - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-musl }
-          # Nix has dropped Intel macOS, so that one is cross-built.
-          - { os: macos-latest, target: x86_64-apple-darwin }
-          - { os: macos-latest, target: aarch64-apple-darwin }
+          - { name: x86_64-linux, os: ubuntu-22.04, targets: x86_64-unknown-linux-musl }
+          - { name: aarch64-linux, os: ubuntu-22.04-arm, targets: aarch64-unknown-linux-musl }
+          # Nix has dropped Intel macOS, so that one is cross-built. Both in one job, as
+          # Apple-silicon runners are scarce and a job that waits 15 minutes for one fails.
+          - { name: darwin, os: macos-latest, targets: aarch64-apple-darwin x86_64-apple-darwin }
     runs-on: ${{ matrix.os }}
     env:
-      TARGET: ${{ matrix.target }}
-      NAME: sleuth-${{ inputs.label }}-${{ matrix.target }}
+      TARGETS: ${{ matrix.targets }}
+      LABEL: ${{ inputs.label }}
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref }}
           persist-credentials: false
       - uses: cachix/install-nix-action@v32
-      - run: nix build -L ".#sleuth-$TARGET"
-      - name: Package
+      - name: Build and package
         shell: bash
         run: |
           set -euo pipefail
-          mkdir "$NAME" dist
-          cp result/bin/sleuth README.md AGENTS.md LICENSE "$NAME/"
-          chmod u+w "$NAME/sleuth"
-          tar czf "dist/$NAME.tar.gz" "$NAME"
-          cd dist && shasum -a 256 "$NAME.tar.gz" > "$NAME.tar.gz.sha256"
+          mkdir dist
+          for target in $TARGETS; do
+            name="sleuth-$LABEL-$target"
+            nix build -L ".#sleuth-$target" -o "result-$target"
+            mkdir "$name"
+            cp "result-$target/bin/sleuth" README.md AGENTS.md LICENSE "$name/"
+            chmod u+w "$name/sleuth"
+            tar czf "dist/$name.tar.gz" "$name"
+            (cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
+          done
       - uses: actions/upload-artifact@v7
         with:
-          name: ${{ env.NAME }}
+          name: binaries-${{ matrix.name }}
           path: dist/
           if-no-files-found: error
 
@@ -79,8 +83,9 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
-          name: ${{ env.NAME }}
+          pattern: binaries-*
           path: dist
+          merge-multiple: true
       - name: Smoke test
         shell: bash
         run: |
