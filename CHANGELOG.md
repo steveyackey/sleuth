@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0](https://github.com/steveyackey/sleuth/compare/v0.1.2...v0.2.0) (2026-12-27)
+
+
+### ⚠ BREAKING CHANGES
+
+* macOS binaries need macOS 15 or later, and `cargo install` no longer works. Use Nix or a release binary; on macOS 11 to 14, stay on v0.1.2.
+
+### Features
+
+* rewrite sleuth in Blood ([#11](https://github.com/steveyackey/sleuth/issues/11)) ([8d42b2a](https://github.com/steveyackey/sleuth/commit/8d42b2afe3d1f5cb962103744fdb2506752d5eca))
+
 ## [0.1.2](https://github.com/steveyackey/sleuth/compare/v0.1.1...v0.1.2) - 2026-12-21
 
 ### Fixed

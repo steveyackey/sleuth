@@ -1,6 +1,6 @@
 Package {
     name: "sleuth"
-    version: "0.1.2" // x-release-please-version
+    version: "0.2.0" // x-release-please-version
     entry: "sleuth.main"
     ffi: Ffi {
         symbols: ["open", "openat", "close", "stat", "lstat", "fstat", "fstatat", "statfs", "fstatfs", "getfsstat", "getattrlistbulk", "syscall", "getrlimit", "setrlimit", "geteuid", "getpwnam", "memcpy", "strlen", "strerror", "creat", "write", "setenv", "chmod", "mkfifo", "sigaction", "pthread_self", "pthread_kill", "sleuth_interrupt"]
