@@ -1,0 +1,113 @@
+/// The C calls std doesn't wrap, and small readers for the structs they fill.
+namespace sleuth
+
+pub shareable extern service Sys {
+    fn open(@ptr path: [u8], flags: i32) -> i32 fails { std.os.Errno } = "open"
+    fn openat(dir: i32, @ptr name: [u8], flags: i32) -> i32 fails { std.os.Errno } = "openat"
+    fn close(fd: i32) -> i32 = "close"
+    fn stat(@ptr path: [u8], mut st: std.sys.CStat) -> i32 = "stat"
+    fn lstat(@ptr path: [u8], mut st: std.sys.CStat) -> i32 = "lstat"
+    fn fstat(fd: i32, mut st: std.sys.CStat) -> i32 = "fstat"
+    fn fstatat(dir: i32, @ptr name: [u8], mut st: std.sys.CStat, flags: i32) -> i32 = "fstatat"
+    fn statfs(@ptr path: [u8], @ptr mut into: [u8]) -> i32 = "statfs"
+    fn fstatfs(fd: i32, @ptr mut into: [u8]) -> i32 = "fstatfs"
+    fn getfsstat(@ptr mut into: [u8], size: i32, flags: i32) -> i32 = "getfsstat"
+    fn getattrlistbulk(fd: i32, @ptr want: [u8], @ptr mut into: [u8], size: std.ffi.CSize, options: u64) -> i32 fails { std.os.Errno } = "getattrlistbulk"
+    fn getdents64(number: i64, fd: i64, @ptr mut into: [u8], size: u64) -> i64 fails { std.os.Errno } = "syscall"
+    fn getrlimit(what: i32, @ptr mut limits: [u64]) -> i32 = "getrlimit"
+    fn setrlimit(what: i32, @ptr limits: [u64]) -> i32 = "setrlimit"
+    fn geteuid() -> u32 = "geteuid"
+    fn getpwnam(@ptr name: [u8]) -> u64 = "getpwnam"
+    fn load(@ptr mut into: [u8], from: u64, n: std.ffi.CSize) -> u64 = "memcpy"
+    fn strlen(at: u64) -> u64 = "strlen"
+    fn strerror(code: i32) -> u64 = "strerror"
+    fn why_stat(@ptr path: [u8], mut st: std.sys.CStat) -> i32 fails { std.os.Errno } = "stat"
+    fn creat(@ptr path: [u8], mode: u16) -> i32 fails { std.os.Errno } = "creat"
+    fn write(fd: i32, @ptr bytes: [u8], size: u64) -> i64 fails { std.os.Errno } = "write"
+    fn setenv(@ptr name: [u8], @ptr value: [u8], over: i32) -> i32 = "setenv"
+    fn chmod(@ptr path: [u8], mode: u32) -> i32 = "chmod"
+    fn mkfifo(@ptr path: [u8], mode: u32) -> i32 = "mkfifo"
+    fn sigaction(signal: i32, @ptr act: [u8], @ptr old: Option<[u8]>) -> i32 = "sigaction"
+    fn pthread_self() -> u64 = "pthread_self"
+    fn pthread_kill(thread: u64, signal: i32) -> i32 = "pthread_kill"
+}
+
+/// The bytes of `s` with the NUL that C wants at the end.
+pub fn cstr(s: str) -> Vec<u8> {
+    let v = std.bytes.of_str(s)
+    v.push(0)
+    v
+}
+
+pub fn is_mac() -> bool { std.os.target() is .MacOs }
+
+/// `stat(2)`, following links.
+pub fn stat_path(path: str) -> Option<std.sys.CStat> needs { Sys } {
+    let st = std.sys.zero_stat()
+    if Sys.stat(cstr(path), mut st) != 0 { return .None }
+    .Some(st)
+}
+
+pub fn lstat_path(path: str) -> Option<std.sys.CStat> needs { Sys } {
+    let st = std.sys.zero_stat()
+    if Sys.lstat(cstr(path), mut st) != 0 { return .None }
+    .Some(st)
+}
+
+pub fn stat_dev(st: std.sys.CStat) -> u64 { st.words[0].to_u64() & std.sys.stat_layout().dev_mask }
+
+/// Bytes allocated on disk, like du.
+pub fn stat_alloc(st: std.sys.CStat) -> u64 { st.words[std.sys.stat_layout().blocks_at].to_u64() * 512 }
+
+pub fn stat_nlink(st: std.sys.CStat) -> u64 {
+    let n = std.sys.stat_layout()
+    (st.words[n.nlink_at].to_u64() >> n.nlink_shift) & n.nlink_mask
+}
+
+priv const FORMAT: u16 = 0o170000
+
+pub fn stat_is_dir(st: std.sys.CStat) -> bool { (std.sys.stat_mode(st) & FORMAT) == 0o040000 }
+pub fn stat_is_file(st: std.sys.CStat) -> bool { (std.sys.stat_mode(st) & FORMAT) == 0o100000 }
+
+pub fn is_dir(path: str) -> bool needs { Sys } { if stat_path(path) is .Some(st) { stat_is_dir(st) } else { false } }
+pub fn is_file(path: str) -> bool needs { Sys } { if stat_path(path) is .Some(st) { stat_is_file(st) } else { false } }
+pub fn exists(path: str) -> bool needs { Sys } { stat_path(path).is_some() }
+
+/// The text from `at` up to its NUL, at most `most` bytes.
+pub fn text_at(b: [u8], at: u64, most: u64) -> str {
+    let end = std.bytes.find_byte(b, at, at + most, 0)
+    std.text.from_utf8_lossy(b[at..end])
+}
+
+/// The home folder that the account `user` has in the password database.
+pub fn account_home(user: str) -> Option<str> needs { Sys } {
+    let entry = Sys.getpwnam(cstr(user))
+    if entry == 0 { return .None }
+    // struct passwd: pw_dir comes after more fields on macOS.
+    let field: u64 = if is_mac() { 48 } else { 32 }
+    let word: [u8; 8] = [0; 8]
+    let _ = Sys.load(mut word, entry + field, std.ffi.CSize.from_u64(8))
+    let at = std.bytes.load_u64_le(word, 0)
+    if at == 0 { return .None }
+    .Some(c_text(at))
+}
+
+/// The C string at an address.
+priv fn c_text(at: u64) -> str needs { Sys } {
+    let n = Sys.strlen(at)
+    let b = Vec.filled(n, 0u8)
+    let _ = Sys.load(mut b, at, std.ffi.CSize.from_u64(n))
+    std.text.from_utf8_lossy(b)
+}
+
+/// An error of the system in words, such as "Permission denied (os error 13)".
+pub fn os_error(code: i32) -> str needs { Sys } { "${c_text(Sys.strerror(code))} (os error $code)" }
+
+/// Writes a file in place: --script may name a pipe or /dev/stdout, so nothing is renamed over it.
+pub fn write_file(path: str, text: str) needs { Sys } fails { std.os.Errno } {
+    let fd = Sys.creat(cstr(path), 0o666)?
+    defer { let _ = Sys.close(fd) }
+    let b: [u8] = text
+    let at: u64 = 0
+    while at < b.len() { at += Sys.write(fd, b[at..], b.len() - at)?.to_u64() }
+}

@@ -1,0 +1,105 @@
+namespace sleuth
+
+fn walk(dir: str) -> ScanResult needs { Sys, Handler, std.sys.Fs, std.tasks.Tasks } {
+    let m = Meter.new()
+    scan(dir, ScanOpts { one_fs: false, top: 10 }, m)
+}
+
+fn find_name(n: Node, name: str) -> u64 { [c.size for c in n.children if c.name == name].len() }
+
+@timeout(ms: 30000)
+test "a fifo and a socket do not block the walk" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, std.tasks.PoolTasks, Sys, Handler } {
+        let t = std.r#test.TempDir.keep(std.r#test.TempDir.new_in("/tmp", "sleuth-")?)
+        // (The path of a socket has to be short, so not in $TMPDIR.)
+        defer { std.sys.Fs.remove_tree(t) ?? () }
+        std.sys.Fs.write(join(t, "real.bin"), Vec.filled(8192, 7u8))?
+        std.sys.Fs.create_dir(join(t, "sub"))?
+        assert Sys.mkfifo(cstr(join(t, "pipe")), 0o600) == 0
+        let socket = std.os.unix_listen(join(t, "sock"), 1)?
+        let r = walk(t)
+        std.os.close_quiet(move socket)
+        // Nothing should need the watchdog.
+        assert r.stats.blocked == 0
+        assert r.stats.denied == 0
+        assert r.stats.dirs == 2
+        assert r.stats.files == 3
+        assert r.root.size >= 8192
+    }
+}
+
+@timeout(ms: 30000)
+test "the watchdog breaks an open that would never return" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, std.tasks.PoolTasks, Sys, Handler } {
+        // A FIFO with no writer blocks in open(2) exactly like a consent-gated container.
+        let t = std.r#test.TempDir.keep(std.r#test.TempDir.new()?)
+        defer { std.sys.Fs.remove_tree(t) ?? () }
+        let pipe = cstr(join(t, "pipe"))
+        assert Sys.mkfifo(pipe, 0o600) == 0
+        catch_alarm()
+        let guarded: Vec<std.sync.Atomic<u64>> = [std.sync.Atomic.new(0u64)]
+        let until: Vec<std.sync.Atomic<u64>> = [std.sync.Atomic.new(0u64)]
+        let stop = std.sync.WaitFlag.new()
+        let code: i32 = 0
+        scope {
+            let watcher = fork { watch(guarded, until, stop) }
+            let deadline = std.perf.now_ns() + 100_000_000
+            until[0].store(deadline, .Relaxed)
+            guarded[0].store(Sys.pthread_self(), .Release)
+            while code == 0 || (code == 4 && std.perf.now_ns() < deadline) {
+                code = try {
+                    let _ = Sys.open(pipe, 0)?
+                    -1
+                } catch { std.os.Errno { code: why } => why }
+            }
+            guarded[0].store(0, .Release)
+            stop.notify_all()
+            std.tasks.Task.join_ok(move watcher)
+        }
+        std.sync.WaitFlag.close(move stop)
+        // EINTR
+        assert code == 4
+    }
+}
+
+@timeout(ms: 30000)
+test "an unreadable folder is reported as denied, not blocked" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, std.tasks.PoolTasks, Sys, Handler } {
+        let t = std.r#test.TempDir.keep(std.r#test.TempDir.new()?)
+        defer { std.sys.Fs.remove_tree(t) ?? () }
+        let locked = join(t, "locked")
+        std.sys.Fs.create_dir(locked)?
+        assert Sys.chmod(cstr(locked), 0) == 0
+        let r = walk(t)
+        assert Sys.chmod(cstr(locked), 0o700) == 0
+        assert r.stats.blocked == 0
+        // root ignores the mode bits
+        let denied: Vec<str> = if Sys.geteuid() == 0 { [] } else { ["locked"] }
+        assert [leaf(p).clone() for p in r.stats.denied_paths] == denied
+        assert r.stats.denied == denied.len()
+    }
+}
+
+test "sizes add up, and build output is told from sources" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, std.tasks.PoolTasks, Sys, Handler } {
+        let t = std.r#test.TempDir.keep(std.r#test.TempDir.new()?)
+        defer { std.sys.Fs.remove_tree(t) ?? () }
+        for d in ["web", "web/node_modules", "web/node_modules/a", "web/node_modules/a/node_modules", "rs", "rs/target", "plain", "plain/target"] { std.sys.Fs.create_dir(join(t, d))? }
+        for f in ["web/node_modules/a/x", "web/node_modules/a/node_modules/y", "rs/target/z", "rs/Cargo.toml", "plain/target/w"] { std.sys.Fs.write(join(t, f), Vec.filled(1_100_000, 7u8))? }
+        let r = walk(t)
+        let names = [leaf(parent(a.path)).clone() for a in r.artifacts]
+        // Not the node_modules inside another, nor a target/ without a Cargo.toml.
+        assert names == ["web", "rs"]
+        assert r.stats.files == 5
+        assert r.root.children.len() == 3
+        assert r.root.size == r.root.children[0].size + r.root.children[1].size + r.root.children[2].size
+        assert r.largest_files.len() == 5
+    }
+}
+
+test "places that macOS gates are known" {
+    assert known_gated("/Users/u/Library/Group Containers/x") == is_mac()
+    assert known_gated("/Users/u/Library/Containers") == is_mac()
+    assert !known_gated("/Users/u/Library/Caches/x")
+    assert !known_gated("/Users/u/Containers")
+}

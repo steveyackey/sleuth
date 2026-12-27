@@ -54,14 +54,24 @@ processes still hold open; you need sudo to see other users' processes.
 
 ## Working on sleuth
 
-- `nix develop` gives you the toolchain and enables the commit hook. Or use rustup and run `git config core.hooksPath .githooks`.
-- `cargo build --release && ./target/release/sleuth ~ --actions` is the fastest end-to-end check.
-  Compare totals with `du -sk --one-file-system <dir>`; sleuth should come out a little lower, because it doesn't count directory blocks.
-- Platform code is split with `#[cfg(target_os = ...)]`: `scan.rs` (getattrlistbulk on macOS, getdents64+fstatat on
-  Linux), `sys.rs` (APFS/tmutil on macOS, /proc on Linux), and `rules.rs` (shared, macOS and Linux rule tables).
-  Check the other OS still compiles: `cargo check --target aarch64-apple-darwin` and `--target x86_64-unknown-linux-gnu`.
+sleuth is written in Blood. The compiler comes from the flake (`blood-nix`), never from an installer or `blood update`.
+
+- `nix develop` gives you `blood`, links the Blood skill for this compiler version into `.claude/skills` and
+  `.agents/skills` (read it before writing Blood), and enables the commit hook.
+- `blood check`, `blood lint` and `blood test` must all pass. `nix build .#sleuth` runs the three and builds.
+- `blood build sleuth.main --release -o sleuth && ./sleuth ~ --actions` is the fastest end-to-end check.
+  Compare totals with `du -skx <dir>`; sleuth should come out a little lower, because it doesn't count directory blocks.
+- `src/`: `scan.blood` (getattrlistbulk on macOS, getdents64+fstatat on Linux), `sys.blood` (APFS/tmutil on macOS, /proc
+  on Linux), `nix.blood` (store forensics), `rules.blood` (shared, macOS and Linux rule tables), `report.blood` (text, JSON,
+  actions, script), `cli.blood` (options and help), `os.blood` (C calls), `util.blood`, `main.blood`, and `*_tests.blood`.
+- A new C call goes into `os.blood` and the `symbols` list in `package.blood`. For one that only macOS has, test
+  `std.os.target() is .MacOs` in the function that makes the call, or the Linux build won't link.
+- Struct layouts differ per target: Intel and Apple-silicon macOS (`statfs`), glibc and musl. Release binaries are the
+  flake's `sleuth-<target>` packages: static musl on Linux, and an Intel macOS one cross-built on Apple silicon.
+  CI runs all four on machines without Nix.
 - **Commits must be [Conventional Commits](https://www.conventionalcommits.org)** (`feat:`, `fix:`, `docs:`, `ci:`,
   `chore:`, …; `!` for breaking changes). CI enforces this on every PR commit and on the PR title.
-- Releases are automatic. On each push to `main`, release-plz opens or updates a release PR (version bump +
-  CHANGELOG). Merging it tags `vX.Y.Z`, creates the GitHub release and attaches static binaries for
-  x86_64/aarch64 Linux (musl) and macOS. Don't bump versions or edit CHANGELOG.md by hand.
+- Releases are automatic. On each push to `main`, release-please opens or updates a release PR (version bump +
+  CHANGELOG). Merging it tags `vX.Y.Z`, creates the GitHub release and attaches the binaries for
+  x86_64/aarch64 Linux and macOS. Don't bump versions or edit CHANGELOG.md by hand: the version is in
+  `package.blood` and `src/cli.blood`, on the lines marked `x-release-please-version`.

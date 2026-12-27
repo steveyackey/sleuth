@@ -1,6 +1,6 @@
 // Conventional Commits, enforced in CI (.github/workflows/ci.yml) and locally by
-// .githooks/commit-msg. release-plz turns them into the changelog and next version:
-// fix: → patch, feat: → minor, feat!: or "BREAKING CHANGE:" → major.
+// .githooks/commit-msg. release-please turns them into the changelog and next version.
+// Before 1.0: fix: and feat: → patch, feat!: or "BREAKING CHANGE:" → minor.
 export default {
   extends: ['@commitlint/config-conventional'],
   rules: {

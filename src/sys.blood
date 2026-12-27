@@ -1,0 +1,245 @@
+/// Space that a folder walk can't see.
+/// macOS: other APFS volumes, local snapshots, swap.
+/// Linux: deleted files still held open by running processes, swap.
+namespace sleuth
+
+@derive(std.Json)
+pub struct Volume {
+    pub name: str = ""
+    pub mount: str = ""
+    pub device: str = ""
+    pub fstype: str = ""
+    pub used: u64 = 0
+    pub avail: u64 = 0
+    pub total: u64 = 0
+}
+
+@derive(std.Json)
+pub struct SystemFacts {
+    /// Other APFS volumes sharing the same disk (they compete for the same free space).
+    pub sibling_volumes: Vec<Volume> = []
+    pub local_snapshots: Vec<str> = []
+    pub swap_used: Option<u64> = .None
+    pub sleepimage: Option<u64> = .None
+    /// Deleted files on the scanned filesystem that a process still holds open (Linux).
+    @std.Json(omit_empty)
+    pub deleted_open: Vec<OpenDeleted> = []
+    /// False when some processes couldn't be inspected (not root).
+    pub saw_all_processes: bool = true
+}
+
+/// The facts, and what the scanned volume itself holds where that is known better than from statfs.
+pub struct Gathered { pub facts: SystemFacts, pub scan_used: Option<u64> = .None }
+
+/// Space held by one process through files that were deleted but are still open.
+@derive(std.Json)
+pub struct OpenDeleted {
+    pub pid: u64
+    pub process: str
+    pub bytes: u64
+    pub files: u64
+    pub example: str
+}
+
+/// What a program prints, whatever its exit status; nothing if it can't be started.
+pub fn output_of(program: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let got = std.sys.Process.run_status(std.sys.Command { args: args.clone(), ..std.sys.command(program) }) catch { std.sys.IoError { .. } => { return .None } }
+    .Some(got.stdout)
+}
+
+priv fn less(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
+/// Where macOS's struct statfs has its fields. For Intel the linker finds the call from before
+/// 64-bit inodes, whose struct is another one.
+@derive(Copy)
+priv struct Layout { size: u64, blocks: u64, fstype: u64, fstype_len: u64, mount: u64, device: u64, path_len: u64 }
+
+priv fn mac_layout() -> Layout {
+    if std.os.host_cpu() is .Aarch64 { Layout { size: 2168, blocks: 8, fstype: 72, fstype_len: 16, mount: 88, device: 1112, path_len: 1024 } } else { Layout { size: 336, blocks: 24, fstype: 104, fstype_len: 15, mount: 119, device: 209, path_len: 90 } }
+}
+
+priv fn mac_volume(b: [u8], at: u64) -> Volume {
+    let l = mac_layout()
+    // f_bsize: 32 bits, or 64 at byte 8.
+    let bs = if l.blocks == 8 { std.bytes.load_u32_le(b, at).to_u64() } else { std.bytes.load_u64_le(b, at + 8) }
+    let n = at + l.blocks
+    let (blocks, free, avail) = (std.bytes.load_u64_le(b, n), std.bytes.load_u64_le(b, n + 8), std.bytes.load_u64_le(b, n + 16))
+    Volume { mount: text_at(b, at + l.mount, l.path_len), device: text_at(b, at + l.device, l.path_len), fstype: text_at(b, at + l.fstype, l.fstype_len), used: less(blocks, free) * bs, avail: avail * bs, total: blocks * bs }
+}
+
+/// The filesystem that holds `path`.
+pub fn volume_of(path: str) -> Option<Volume> needs { Sys, std.sys.Fs } {
+    let s = Vec.filled(4096, 0u8)
+    if Sys.statfs(cstr(path), mut s) != 0 { return .None }
+    if is_mac() { return .Some(mac_volume(s, 0)) }
+    // f_blocks is in units of f_frsize (f_bsize is only the preferred I/O size).
+    let (size, unit) = (std.bytes.load_u64_le(s, 8), std.bytes.load_u64_le(s, 72))
+    let bs = if unit > 0 { unit } else { size }
+    let (blocks, free, avail) = (std.bytes.load_u64_le(s, 16), std.bytes.load_u64_le(s, 24), std.bytes.load_u64_le(s, 32))
+    let v = Volume { used: less(blocks, free) * bs, avail: avail * bs, total: blocks * bs }
+    // The mount holding path: the longest mount point it sits under (the last one wins on overmounts).
+    for m in read_mounts() {
+        if under(path, m.at) && m.at.len() >= v.mount.len() {
+            v.mount = m.at.clone()
+            v.device = m.device.clone()
+            v.fstype = m.fstype.clone()
+        }
+    }
+    .Some(v)
+}
+
+priv fn mac_volumes() -> Vec<Volume> needs { Sys } {
+    // Written out, so that other systems never look for this call when linking.
+    if !(std.os.target() is .MacOs) { return [] }
+    let each = mac_layout().size
+    let b = Vec.filled(each * 256, 0u8)
+    // MNT_NOWAIT
+    let size = b.len().to_i32()
+    let n = Sys.getfsstat(mut b, size, 2)
+    if n <= 0 { return [] }
+    [mac_volume(b, i * each) for i in 0..n.to_u64()]
+}
+
+/// "/dev/disk3s5" -> "disk3"
+pub fn container_of(device: str) -> Option<str> {
+    let rest = std.text.strip_prefix(device, "/dev/disk") catch { NotFound => { return .None } }
+    let n: u64 = 0
+    while n < rest.len() && std.text.is_ascii_digit(rest.byte(n)) { n += 1 }
+    if n == 0 { .None } else { .Some("disk${rest[..n]}") }
+}
+
+/// "/dev/disk3s1s1" (a sealed-system snapshot) belongs to volume "disk3s1".
+pub fn same_dev(from: str, dev: str) -> bool {
+    let m = std.text.strip_prefix(from, "/dev/") ?? from.clone()
+    m == dev || m.starts_with("${dev}s")
+}
+
+priv struct Apfs { container: str, device: str, used: u64, name: str }
+
+priv fn str_in(v: std.json.Value, key: str) -> str { if v.get_view(key) is .Some(x) { x.as_str() ?? "" } else { "" } }
+
+/// Per-volume usage from diskutil. statfs reports the whole container's usage for every
+/// APFS volume, so it can't tell volumes apart.
+priv fn apfs_volumes() -> Vec<Apfs> needs { std.sys.Process } {
+    let text = output_of("sh", ["-c", "diskutil apfs list -plist | plutil -convert json -o - -"]) ?? ""
+    let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => { return [] } }
+    let out: Vec<Apfs> = []
+    let .Some(all) = v.get_view("Containers") else { return [] }
+    for i in 0..all.len() {
+        let .Some(c) = all.at_view(i) else { continue }
+        let .Some(vols) = c.get_view("Volumes") else { continue }
+        for k in 0..vols.len() {
+            let .Some(vol) = vols.at_view(k) else { continue }
+            let used: u64 = if vol.get_view("CapacityInUse") is .Some(n) { n.as_u64() ?? 0 } else { 0 }
+            out.push(Apfs { container: str_in(c, "ContainerReference"), device: str_in(vol, "DeviceIdentifier"), used, name: str_in(vol, "Name") })
+        }
+    }
+    out
+}
+
+/// "total = 2048.00M  used = 1234.50M  free = ..." -> the bytes used
+pub fn swap_in(text: str) -> Option<u64> {
+    let at = text.find("used = ") catch { NotFound => { return .None } }
+    let words = std.text.split_whitespace(text[at + 7..])
+    if words.is_empty() || words[0].len() < 2 { return .None }
+    let end = words[0].len() - 1
+    let n = std.num.parse_f64(words[0][..end]) catch { std.Malformed { .. } => { return .None } }
+    let unit: f64 = match words[0].byte(end) { 'K' => 1e3 * 1.024, 'M' => 1e6 * (1.024 * 1.024), 'G' => 1e9 * (1.024 * 1.024 * 1.024), _ => 1.0 }
+    .Some((n * unit).to_u64())
+}
+
+/// The slow-ish probes, run while the walk goes on.
+pub fn gather(scan_volume: Volume) -> Gathered needs { Sys, std.sys.Fs, std.sys.Process } { if is_mac() { gather_mac(scan_volume) } else { gather_linux(scan_volume) } }
+
+priv fn gather_mac(scan_volume: Volume) -> Gathered needs { Sys, std.sys.Process } {
+    let facts = SystemFacts {}
+    let scan_used: Option<u64> = .None
+    let container = container_of(scan_volume.device) ?? ""
+    let mounts = mac_volumes()
+    for v in apfs_volumes() {
+        if v.container != container { continue }
+        if same_dev(scan_volume.device, v.device) {
+            scan_used = .Some(v.used)
+            continue
+        }
+        if v.used < 500_000_000 { continue }
+        let mount = ""
+        for m in mounts {
+            if same_dev(m.device, v.device) {
+                mount = m.mount.clone()
+                break
+            }
+        }
+        facts.sibling_volumes.push(Volume { name: v.name.clone(), mount, device: v.device.clone(), fstype: "apfs", used: v.used })
+    }
+    facts.sibling_volumes.sort_by { a, b => b.used.cmp(a.used) }
+    let snapshots = output_of("tmutil", ["listlocalsnapshots", "/"]) ?? ""
+    for l in snapshots.lines() { if l.contains("com.apple") { facts.local_snapshots.push(l.trim()) } }
+    facts.swap_used = swap_in(output_of("sysctl", ["-n", "vm.swapusage"]) ?? "")
+    if stat_path("/private/var/vm/sleepimage") is .Some(st) { facts.sleepimage = .Some(stat_alloc(st)) }
+    Gathered { facts: move facts, scan_used }
+}
+
+priv fn gather_linux(scan_volume: Volume) -> Gathered needs { Sys, std.sys.Fs } {
+    let facts = SystemFacts { swap_used: linux_swap(std.sys.Fs.read_text("/proc/meminfo") ?? "") }
+    if stat_path(scan_volume.mount) is .Some(st) { find_deleted(stat_dev(st), mut facts) }
+    Gathered { facts: move facts }
+}
+
+/// The swap in use according to /proc/meminfo.
+pub fn linux_swap(text: str) -> Option<u64> {
+    let (total, free): (Option<u64>, Option<u64>) = (.None, .None)
+    for l in text.lines() {
+        let words = std.text.split_whitespace(l)
+        if words.len() < 2 { continue }
+        if words[0] == "SwapTotal:" { total = number(words[1]) }
+        if words[0] == "SwapFree:" { free = number(words[1]) }
+    }
+    if total is .Some(t) { if free is .Some(f) { return .Some(less(t, f) * 1024) } }
+    .None
+}
+
+/// Files that were deleted while a process had them open keep their space until the process
+/// closes them. A walk can't see them; /proc/<pid>/fd can.
+priv fn find_deleted(dev: u64, mut facts: SystemFacts) needs { Sys, std.sys.Fs } {
+    let seen: Set<u64> = Set.new()
+    let procs = std.sys.Fs.list("/proc") catch {
+        std.sys.IoError { .. } => {
+            facts.saw_all_processes = false
+            return
+        }
+    }
+    for p in procs {
+        let .Some(pid) = number(p.name) else { continue }
+        let fds = std.sys.Fs.list("/proc/$pid/fd") catch {
+            std.sys.IoError { .. } => {
+                facts.saw_all_processes = false
+                continue
+            }
+        }
+        let held = OpenDeleted { pid, process: "", bytes: 0, files: 0, example: "" }
+        for fd in fds {
+            let at = "/proc/$pid/fd/${fd.name}"
+            let target = std.sys.Fs.read_link(at) catch { std.sys.IoError { .. } => continue }
+            let name = std.text.strip_suffix(target, " (deleted)") catch { NotFound => continue }
+            // stat follows the magic link to the open file itself.
+            let .Some(st) = stat_path(at) else { continue }
+            if stat_dev(st) != dev || stat_nlink(st) != 0 || !stat_is_file(st) || !seen.insert(std.sys.stat_ino(st)) { continue }
+            let bytes = stat_alloc(st)
+            if bytes == 0 { continue }
+            if held.files == 0 { held.example = name }
+            held.bytes += bytes
+            held.files += 1
+        }
+        if held.files == 0 { continue }
+        let comm = std.sys.Fs.read_text("/proc/$pid/comm") ?? ""
+        held.process = comm.trim()
+        facts.deleted_open.push(move held)
+    }
+    facts.deleted_open.sort_by { a, b => b.bytes.cmp(a.bytes) }
+}
+
+/// `s` as a whole number, if it is one.
+pub fn number(s: str) -> Option<u64> {
+    .Some(std.num.parse_u64(s) catch { std.Malformed { .. } | std.Overflow { .. } => { return .None } })
+}

@@ -10,12 +10,12 @@ and gives you the exact command. You decide what to run.
 ```sh
 nix run github:steveyackey/sleuth            # try it (Linux x86_64/arm64, Apple silicon)
 nix profile install github:steveyackey/sleuth
-cargo install --git https://github.com/steveyackey/sleuth
 ```
 
-Prebuilt binaries for `x86_64`/`aarch64` Linux and macOS are attached to every
+Prebuilt binaries for `x86_64`/`aarch64` Linux and macOS 15 or later are attached to every
 [GitHub release](https://github.com/steveyackey/sleuth/releases). The Linux ones are static (musl), so they run on any
-distro, NixOS included. Intel Macs: use the release binary or `cargo install` (Nix has dropped x86_64-darwin).
+distro, NixOS included. Intel Macs: use the release binary (Nix has dropped x86_64-darwin).
+On macOS 11 to 14, use [v0.1.2](https://github.com/steveyackey/sleuth/releases/tag/v0.1.2).
 
 On NixOS or with nix-darwin/home-manager, add the flake as an input and use `inputs.sleuth.packages.${system}.default`
 (or `overlays.default`, which adds `pkgs.sleuth`).
@@ -77,16 +77,19 @@ On Linux, `sudo` lets sleuth read root-only folders and check every process for 
   and mtime for a whole batch of entries, instead of `readdir` plus one `lstat` per file.
 - Linux: `getdents64(2)` into a reused buffer, then `fstatat(2)` relative to the open directory, only for
   non-directories (`d_type` already identifies folders). It skips pseudo filesystems and walks btrfs subvolumes.
-- Folders are scanned in parallel with work stealing (rayon), opened with `openat` relative to their parent.
+- Folders are scanned in parallel by workers that share what they find, opened with `openat` relative to their parent.
 - Only folders ≥ 1 MB are kept in memory.
 
-On a ~510k-file cache folder it ran in 6.3s, against 13.4s for `du -sk` and 4.6s for `fd` just listing names.
+On a code folder with 670k files, already in the disk cache, it took 2.2s against 9.9s for `du -sk` (Apple silicon).
 In practice the filesystem is the limit.
 
 ## Contributing
 
+sleuth is written in [Blood](https://github.com/anomalyco/blood), packaged with
+[blood-nix](https://github.com/steveyackey/blood-nix). `nix develop` gives you the compiler; `blood test` runs the tests.
+
 Commits follow [Conventional Commits](https://www.conventionalcommits.org) (enforced in CI; `nix develop` installs a
-local hook). [release-plz](https://release-plz.dev) turns them into the changelog and releases: merge its release PR
+local hook). [release-please](https://github.com/googleapis/release-please) turns them into the changelog and releases: merge its release PR
 and the tag, GitHub release and binaries follow. See [AGENTS.md](AGENTS.md).
 
 ## License

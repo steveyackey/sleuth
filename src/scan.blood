@@ -1,0 +1,883 @@
+/// Parallel, read-only directory scanner.
+///
+/// macOS: getattrlistbulk(2), one syscall returns name/type/alloc-size/inode/mtime for a
+/// whole batch of directory entries, instead of readdir + one lstat per file.
+/// Linux: getdents64(2) into a reusable buffer, then fstatat(2) relative to the open
+/// directory for non-directories only (d_type already tells us what's a folder).
+///
+/// Every folder is one `Job` and leaves one `Rec`. Workers keep the folders they find on a stack
+/// of their own and hand some over when another worker has nothing to do. A folder's number is
+/// higher than its parent's, so sizes are added up in one pass from the last to the first.
+namespace sleuth
+
+/// How long one directory open may take before the folder is written off.
+///
+/// macOS stalls `open()` forever on some TCC-gated app containers
+/// (`~/Library/Group Containers/group.com.docker`, …) and on File Provider folders that
+/// are materialising: `stat` and `access` answer instantly, but opening the folder for a
+/// read waits on a consent check a non-interactive process never gets an answer to. A
+/// stale network mount has the same shape. A signal does break the wait, so a watchdog
+/// sends one to any thread that has been inside an open for longer than this.
+priv const OPEN_TIMEOUT: u64 = 2_000_000_000
+
+/// Timeout for a folder we already suspect: a sibling of one that blocked, or one inside
+/// a location macOS gates by design (see `known_gated`). These either answer at once or
+/// never, so waiting the full timeout only makes the walk slow.
+priv const SUSPECT_TIMEOUT: u64 = 150_000_000
+
+/// How often the watchdog checks for overrun opens. Detection is accurate to this.
+priv const WATCH_EVERY: u64 = 100_000_000
+
+/// A folder in the finished tree.
+pub struct Node {
+    pub name: str
+    /// Bytes actually allocated on disk (like du), hard links counted once.
+    pub size: u64
+    pub files: u64
+    /// Newest file mtime anywhere below (unix seconds).
+    pub newest: i64 = 0
+    /// Biggest first, without those below `ScanOpts.prune_min`.
+    pub children: Vec<Node> = []
+}
+
+pub struct BigFile {
+    pub path: str
+    pub size: u64
+    pub mtime: i64
+}
+
+pub struct Artifact {
+    pub kind: ArtifactKind
+    pub path: str
+    pub size: u64
+    /// Newest mtime in the owning project, ignoring build/dependency folders.
+    pub project_newest: i64
+}
+
+/// What the walk found, for the report: counts and the folders it had to give up on.
+pub struct Stats {
+    pub files: u64 = 0
+    pub dirs: u64 = 0
+    pub seconds: f64 = 0.0
+    pub denied: u64 = 0
+    pub denied_paths: Vec<str> = []
+    /// Folders whose open never returned: consent-gated containers, dead mounts.
+    pub blocked: u64 = 0
+    pub blocked_paths: Vec<str> = []
+    pub skipped_mounts: Vec<str> = []
+}
+
+pub struct ScanResult {
+    pub root: Node
+    pub largest_files: Vec<BigFile>
+    pub artifacts: Vec<Artifact>
+    pub stats: Stats
+}
+
+@derive(Copy)
+pub struct ScanOpts {
+    pub one_fs: bool = true
+    /// How many of the largest files to keep.
+    pub top: u64 = 1
+    pub prune_min: u64 = 1_000_000
+    pub threads: u64 = 4
+}
+
+/// What a walk has seen so far, for others to read while it goes on.
+pub struct Meter {
+    pub files: std.sync.Atomic<u64>
+    pub bytes: std.sync.Atomic<u64>
+}
+
+pub fn Meter.new() -> Meter { Meter { files: std.sync.Atomic.new(0u64), bytes: std.sync.Atomic.new(0u64) } }
+
+/// A folder to visit.
+priv struct Job {
+    id: u64
+    up: u64
+    /// The parent's descriptor, held open for its children, or -1. Opening by name in there
+    /// avoids resolving the full path again (and contending on shared ancestors).
+    dir: i32
+    /// Raw bytes, as a name need not be UTF-8, and a NUL at the end.
+    path: Vec<u8>
+    /// Where the last name starts in `path`.
+    leaf: u64
+    kind: Option<ArtifactKind>
+    /// Below an artifact or a virtualenv.
+    inside: bool
+}
+
+/// What a visited folder has itself; sums come later.
+priv struct Rec {
+    id: u64
+    up: u64
+    name: str
+    size: u64 = 0
+    files: u64 = 0
+    newest: i64 = 0
+    kind: Option<ArtifactKind> = .None
+    venv: bool = false
+    /// Its children are below an artifact or a virtualenv.
+    inside: bool = false
+}
+
+@derive(Copy, Eq, Hash)
+priv struct Inode { dev: u64, ino: u64 }
+
+/// A file with several names.
+priv struct Linked { ino: u64, alloc: u64, mtime: i64, name: str }
+
+/// What tells which folders beside a file are build output.
+@derive(Copy)
+pub struct Flags {
+    pub cargo: bool = false
+    pub gradle: bool = false
+    pub dotnet: bool = false
+    pub podfile: bool = false
+    pub pyvenv: bool = false
+}
+
+pub fn Flags.observe(mut f: Flags, name: [u8]) {
+    let n = name.len()
+    if n < 6 || n > 64 { return }
+    if std.bytes.eq(name, b"Cargo.toml") { f.cargo = true }
+    if std.bytes.eq(name, b"build.gradle") || std.bytes.eq(name, b"build.gradle.kts") || std.bytes.eq(name, b"settings.gradle") || std.bytes.eq(name, b"settings.gradle.kts") { f.gradle = true }
+    if std.bytes.eq(name, b"Podfile") { f.podfile = true }
+    if std.bytes.eq(name, b"pyvenv.cfg") { f.pyvenv = true }
+}
+
+/// Apart from `observe`, as these names can be of any length.
+priv fn is_dotnet_project(name: [u8]) -> bool {
+    let n = name.len()
+    if n < 7 { return false }
+    let end = name[n - 7..n]
+    std.bytes.eq(end, b".csproj") || std.bytes.eq(end, b".fsproj") || std.bytes.eq(end, b".vbproj")
+}
+
+pub fn classify(name: str, f: Flags) -> Option<ArtifactKind> {
+    match name {
+        "node_modules" => .Some(.NodeModules),
+        "target" if f.cargo => .Some(.RustTarget),
+        "build" | ".gradle" if f.gradle => .Some(.GradleBuild),
+        "bin" | "obj" if f.dotnet => .Some(.DotnetBuild),
+        "Pods" if f.podfile => .Some(.CocoaPods),
+        ".next" | ".nuxt" | ".turbo" | ".svelte-kit" | ".parcel-cache" | ".angular" | ".expo" => .Some(.JsBuildCache),
+        ".terraform" => .Some(.Terraform),
+        ".git" => .Some(.GitRepo),
+        _ => .None,
+    }
+}
+
+/// The largest files one worker has seen.
+priv struct Top {
+    cap: u64
+    /// Nothing smaller can still get in.
+    min: u64 = 0
+    all: Vec<BigFile> = []
+}
+
+priv fn trim_top(mut t: Top) {
+    t.all.sort_by { a, b => if a.size == b.size { path_order(a.path, b.path) } else { b.size.cmp(a.size) } }
+    t.all.truncate(t.cap)
+    if t.all.len() == t.cap { t.min = t.all[t.cap - 1].size }
+}
+
+priv fn offer(mut t: Top, move f: BigFile) {
+    if f.size < t.min { return }
+    t.all.push(move f)
+    if t.all.len() >= t.cap * 2 + 16 { trim_top(mut t) }
+}
+
+/// What one worker brings back.
+priv struct Found {
+    recs: Vec<Rec> = []
+    top: Top
+    dirs: u64 = 0
+    denied: u64 = 0
+    denied_paths: Vec<str> = []
+    blocked_paths: Vec<str> = []
+    skipped: Vec<str> = []
+}
+
+/// The entries of the folder being read.
+priv struct Listing {
+    files: u64 = 0
+    size: u64 = 0
+    newest: i64 = 0
+    flags: Flags = Flags {}
+    subs: Vec<Vec<u8>> = []
+    linked: Vec<Linked> = []
+    big: Vec<Linked> = []
+}
+
+priv fn Listing.reset(mut l: Listing) {
+    l.files = 0
+    l.size = 0
+    l.newest = 0
+    l.flags = Flags {}
+    l.subs.clear()
+    l.linked.clear()
+    l.big.clear()
+}
+
+/// Notes one entry that is not a folder.
+priv fn note_file(mut l: Listing, name: [u8], alloc: u64, ino: u64, nlink: u64, mtime: i64, min: u64) {
+    l.files += 1
+    l.flags.observe(name)
+    if is_dotnet_project(name) { l.flags.dotnet = true }
+    if mtime > l.newest { l.newest = mtime }
+    if nlink > 1 {
+        if alloc > 0 { l.linked.push(Linked { ino, alloc, mtime, name: std.text.from_utf8_lossy(name) }) }
+        return
+    }
+    l.size += alloc
+    if alloc > 0 && alloc >= min { l.big.push(Linked { ino, alloc, mtime, name: std.text.from_utf8_lossy(name) }) }
+}
+
+/// What the workers share.
+priv struct Walk {
+    root_dev: u64
+    one_fs: bool
+    fd_budget: u64
+    /// Linux: real mount points. A different st_dev that isn't one of these is a btrfs
+    /// subvolume of the same filesystem, which we walk into.
+    mounts: Set<str>
+    next_id: std.sync.Atomic<u64>
+    /// Folders found and not finished yet.
+    pending: std.sync.Atomic<u64>
+    /// Workers waiting for a folder.
+    idle: std.sync.Atomic<u64>
+    open_fds: std.sync.Atomic<u64>
+    any_blocked: std.sync.Atomic<bool>
+    /// For each descriptor, how many children still want to open something in it.
+    holds: Vec<std.sync.Atomic<u32>>
+    /// For each worker, the thread inside a guarded call (0: none) and when to interrupt it.
+    guarded: Vec<std.sync.Atomic<u64>>
+    until: Vec<std.sync.Atomic<u64>>
+}
+
+/// Remembers which files with several names were counted, and in which folders a child
+/// blocked: containers that block live next to each other.
+priv struct Seen { links: Set<Inode>, risky: Set<str> }
+
+priv const RELAXED: std.sync.Ordering = .Relaxed
+
+/// Locations macOS gates behind app consent: opening a gated folder inside them waits for
+/// a prompt no non-interactive process can answer, forever. The walk still works without
+/// this list, as the watchdog catches anything it misses, but knowing the shape means the
+/// gated ones don't each cost a full timeout. Full Disk Access unlocks them.
+pub fn known_gated(path: str) -> bool {
+    if !is_mac() || !path.contains("/Library/") { return false }
+    let all = names(path)
+    for i in 1..all.len() {
+        let n: view str = all[i]
+        if all[i - 1] == "Library" && (n == "Containers" || n == "Group Containers" || n == "CloudStorage" || n == "Mobile Documents" || n == "FileProvider") { return true }
+    }
+    false
+}
+
+@c_fn("sleuth_interrupt", signal_safe: true)
+pub fn interrupted(_signal: i32) {}
+
+pub shareable extern service Handler {
+    @c_symbol("sleuth_interrupt")
+    fn address() -> std.ffi.CFn<fn(i32) -> ()>
+}
+
+priv const SIGALRM: i32 = 14
+priv const EINTR: i32 = 4
+priv const ETIMEDOUT: i32 = -1
+
+/// Makes SIGALRM do nothing but break the call a thread is in: without SA_RESTART the
+/// blocked syscall comes back with EINTR, which is the only way out of an open waiting on a
+/// consent prompt.
+pub fn catch_alarm() needs { Sys, Handler } {
+    // struct sigaction: the handler first; the rest, mask and flags, stays 0.
+    let act: [u8; 152] = [0; 152]
+    std.bytes.store_u64_le_slice(mut act, 0, Handler.address().raw())
+    let _ = Sys.sigaction(SIGALRM, act, .None)
+}
+
+/// Signals each thread that has sat in a guarded call past its deadline, until `stop`.
+pub fn watch(guarded: Vec<std.sync.Atomic<u64>>, until: Vec<std.sync.Atomic<u64>>, stop: std.sync.WaitFlag) needs { Sys } {
+    while !stop.wait_timeout(WATCH_EVERY) {
+        let now = std.perf.now_ns()
+        for i in 0..guarded.len() {
+            let thread = guarded[i].load(.Acquire)
+            if thread != 0 && until[i].load(.Acquire) <= now { let _ = Sys.pthread_kill(thread, SIGALRM) }
+        }
+    }
+}
+
+/// Raises the limit on open files, and gives how many folders may be kept open.
+priv fn raise_fd_limit() -> u64 needs { Sys } {
+    let what: i32 = if is_mac() { 8 } else { 7 }
+    let now: [u64; 2] = [0, 0]
+    if Sys.getrlimit(what, mut now) != 0 { return 200 }
+    let tries: [u64; 4] = [65_536, 24_576, 10_240, 4_096]
+    for t in tries {
+        let want = std.num.min(t, now[1])
+        if want <= now[0] { break }
+        let new: [u64; 2] = [want, now[1]]
+        if Sys.setrlimit(what, new) == 0 {
+            now[0] = want
+            break
+        }
+    }
+    // Leave headroom for folders being opened right now and for stdio.
+    let soft = std.num.min(now[0], 65_536)
+    if soft > 288 { soft - 256 } else { 32 }
+}
+
+/// The path of a job without its NUL, for people.
+priv fn shown(j: Job) -> str { std.text.from_utf8_lossy(j.path.view_of()[0..j.path.len() - 1]) }
+
+/// O_DIRECTORY is what keeps the walk away from non-directories: a FIFO, socket or device
+/// node fails with ENOTDIR without ever being opened, so it can't block. With it O_NOFOLLOW
+/// and O_CLOEXEC.
+priv fn open_flags() -> i32 {
+    if is_mac() { return 0x0110_0100 }
+    if std.os.host_cpu() is .Aarch64 { 0o2000000 | 0o40000 | 0o100000 } else { 0o2000000 | 0o200000 | 0o400000 }
+}
+
+/// Closes `fd` when the last child that wanted it is done with it.
+priv fn let_go(w: Walk, fd: i32) needs { Sys } {
+    if fd < 0 { return }
+    if w.holds[fd.to_u64()].fetch_sub(1, .AcqRel) == 1 { shut(w, fd) }
+}
+
+priv fn shut(w: Walk, fd: i32) needs { Sys } {
+    let _ = Sys.close(fd)
+    let _ = w.open_fds.fetch_sub(1, RELAXED)
+}
+
+/// `ETIMEDOUT` stands for a folder that never answered.
+priv fn open_dir(w: Walk, j: Job, deadline: u64) -> i32 needs { Sys } fails { std.os.Errno } {
+    let flags = open_flags()
+    let by_name = j.dir >= 0
+    loop {
+        let got = try { if by_name { Sys.openat(j.dir, j.path.view_of()[j.leaf..], flags)? } else { Sys.open(j.path, flags)? } } catch {
+            std.os.Errno { code } => {
+                if code == EINTR {
+                    // The watchdog ran out of patience, or it was some other signal.
+                    if std.perf.now_ns() >= deadline { fail std.os.Errno { code: ETIMEDOUT } }
+                    continue
+                }
+                // Out of descriptors: again by absolute path after others close.
+                if (code == std.os.EMFILE || code == std.os.ENFILE) && by_name {
+                    by_name = false
+                    continue
+                }
+                fail std.os.Errno { code }
+            }
+        }
+        let _ = w.open_fds.fetch_add(1, RELAXED)
+        return got
+    }
+}
+
+@derive(Copy)
+priv enum Listed {
+    /// Listed; the directory's st_dev.
+    Ok { dev: u64 }
+    /// On another filesystem; skipped and reported.
+    OtherFs
+    /// Kernel/virtual filesystem (/proc, /sys, snap squashfs…) or RAM: skipped silently.
+    Ignored
+}
+
+@derive(Copy)
+priv enum Other {
+    /// /proc, /sys, cgroups, snap squashfs, overlay mounts…: never worth walking.
+    Pseudo
+    /// tmpfs/ramfs: memory, not disk.
+    Ram
+    /// A btrfs subvolume of the same filesystem (different st_dev, but not a mount).
+    Subvolume
+    Disk
+}
+
+/// Linux's statfs f_type of what is not on a disk.
+priv const PSEUDO: [u32; 20] = [
+    0x9fa0, // proc
+    0x6265_6572, // sysfs
+    0x1cd1, // devpts
+    0x0027_e0eb, // cgroup
+    0x6367_7270, // cgroup2
+    0x6462_6720, // debugfs
+    0x7472_6163, // tracefs
+    0x7363_6673, // securityfs
+    0x6165_676c, // pstore
+    0xcafe_4a11, // bpf
+    0xde5e_81e4, // efivarfs
+    0x6265_6570, // configfs
+    0x6573_5543, // fusectl
+    0x1980_0202, // mqueue
+    0x9584_58f6, // hugetlbfs
+    0x4249_4e4d, // binfmt_misc
+    0x0187, // autofs
+    0x6e73_6673, // nsfs
+    0x7371_7368, // squashfs (snaps, AppImages: their image files are counted where they live)
+    0x794c_7630, // overlayfs (container rootfs views of data counted elsewhere)
+]
+
+/// Only Linux tells these apart.
+priv fn other_fs(w: Walk, fd: i32, path: str) -> Other needs { Sys } {
+    if is_mac() { return .Disk }
+    let s: [u8; 256] = [0; 256]
+    if Sys.fstatfs(fd, mut s) != 0 { return .Disk }
+    let t = std.bytes.load_u32_le(s, 0)
+    for p in PSEUDO { if p == t { return .Pseudo } }
+    if t == 0x0102_1994 || t == 0x8584_58f6 { return .Ram }
+    if t == 0x9123_683e && !w.mounts.contains(path) { return .Subvolume }
+    .Disk
+}
+
+priv fn list_dir(w: Walk, j: Job, fd: i32, deadline: u64, mut buf: Vec<u8>, mut l: Listing, min: u64) -> Listed needs { Sys, std.sys.Fs } fails { std.os.Errno } {
+    let st = std.sys.zero_stat()
+    let dev = if Sys.fstat(fd, mut st) == 0 { stat_dev(st) } else { 0 }
+    if dev != w.root_dev && dev != 0 {
+        match other_fs(w, fd, shown(j)) {
+            .Pseudo => { return .Ignored }
+            .Ram => { if w.one_fs { return .Ignored } }
+            .Subvolume => {}
+            .Disk => { if w.one_fs { return .OtherFs } }
+        }
+    }
+    try { if is_mac() { bulk_mac(fd, deadline, mut buf, mut l, min)? } else { bulk_linux(fd, deadline, mut buf, mut l, min)? } } catch {
+        std.os.Errno { code } => {
+            // Give up on the whole folder rather than report a half-read one.
+            if code == ETIMEDOUT { fail std.os.Errno { code } }
+            if l.files == 0 && l.subs.is_empty() {
+                if code != std.os.ENOTSUP && code != std.os.EINVAL { fail std.os.Errno { code } }
+                slow_list(shown(j), mut l, min)
+            }
+        }
+    }
+    .Ok(dev)
+}
+
+// <sys/attr.h>
+priv const ATTR_CMN_NAME: u32 = 0x0000_0001
+priv const ATTR_CMN_OBJTYPE: u32 = 0x0000_0008
+priv const ATTR_CMN_MODTIME: u32 = 0x0000_0400
+priv const ATTR_CMN_FILEID: u32 = 0x0200_0000
+priv const ATTR_CMN_ERROR: u32 = 0x2000_0000
+priv const ATTR_CMN_RETURNED_ATTRS: u32 = 0x8000_0000
+priv const ATTR_FILE_LINKCOUNT: u32 = 0x0000_0001
+priv const ATTR_FILE_ALLOCSIZE: u32 = 0x0000_0004
+priv const VDIR: u32 = 2
+
+priv fn bulk_mac(fd: i32, deadline: u64, mut buf: Vec<u8>, mut l: Listing, min: u64) needs { Sys } fails { std.os.Errno } {
+    // Written out, so that other systems never look for this call when linking.
+    if !(std.os.target() is .MacOs) { fail std.os.Errno { code: std.os.ENOTSUP } }
+    // struct attrlist: how many bitmaps, then those for common, volume, directory, file and fork.
+    let want: [u8; 24] = [0; 24]
+    std.bytes.store_u16_le_slice(mut want, 0, 5)
+    std.bytes.store_u32_le_slice(mut want, 4, ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_ERROR | ATTR_CMN_OBJTYPE | ATTR_CMN_MODTIME | ATTR_CMN_FILEID)
+    std.bytes.store_u32_le_slice(mut want, 16, ATTR_FILE_LINKCOUNT | ATTR_FILE_ALLOCSIZE)
+    let size = std.ffi.CSize.from_u64(buf.len())
+    loop {
+        let n = try { Sys.getattrlistbulk(fd, want, mut buf, size, 0)? } catch {
+            std.os.Errno { code } => {
+                if code != EINTR { fail std.os.Errno { code } }
+                // Materialising a File Provider folder can stall the readdir too.
+                if std.perf.now_ns() >= deadline { fail std.os.Errno { code: ETIMEDOUT } }
+                continue
+            }
+        }
+        if n == 0 { return }
+        let at: u64 = 0
+        let b: [u8] = buf.view_of()
+        for _ in 0..n {
+            let len = std.bytes.load_u32_le(b, at).to_u64()
+            let common = std.bytes.load_u32_le(b, at + 4)
+            let of_file = std.bytes.load_u32_le(b, at + 16)
+            let off = at + 24
+            at += len
+            let err: u32 = 0
+            if common & ATTR_CMN_ERROR != 0 {
+                err = std.bytes.load_u32_le(b, off)
+                off += 4
+            }
+            let (from, to): (u64, u64) = (0, 0)
+            if common & ATTR_CMN_NAME != 0 {
+                from = off + std.bytes.load_u32_le(b, off).to_u64()
+                to = from + std.bytes.load_u32_le(b, off + 4).to_u64()
+                if to > from { to -= 1 }
+                off += 8
+            }
+            let kind: u32 = 0
+            if common & ATTR_CMN_OBJTYPE != 0 {
+                kind = std.bytes.load_u32_le(b, off)
+                off += 4
+            }
+            let mtime: i64 = 0
+            if common & ATTR_CMN_MODTIME != 0 {
+                mtime = std.bytes.load_u64_le(b, off).to_i64()
+                off += 16
+            }
+            let ino: u64 = 0
+            if common & ATTR_CMN_FILEID != 0 {
+                ino = std.bytes.load_u64_le(b, off)
+                off += 8
+            }
+            let nlink: u64 = 1
+            if of_file & ATTR_FILE_LINKCOUNT != 0 {
+                nlink = std.bytes.load_u32_le(b, off).to_u64()
+                off += 4
+            }
+            let alloc: u64 = 0
+            if of_file & ATTR_FILE_ALLOCSIZE != 0 { alloc = std.bytes.load_u64_le(b, off) }
+            if err != 0 || to == from { continue }
+            // Only real directories are opened later; a FIFO, socket or device node counts as
+            // a file and is never touched.
+            if kind == VDIR { l.subs.push(b[from..to].to_vec()) } else { note_file(mut l, b[from..to], alloc, ino, nlink, mtime, min) }
+        }
+    }
+}
+
+priv const DT_DIR: u8 = 4
+priv const AT_SYMLINK_NOFOLLOW: i32 = 0x100
+
+priv fn bulk_linux(fd: i32, deadline: u64, mut buf: Vec<u8>, mut l: Listing, min: u64) needs { Sys } fails { std.os.Errno } {
+    let number: i64 = if std.os.host_cpu() is .Aarch64 { 61 } else { 217 }
+    let size = buf.len()
+    loop {
+        let n = try { Sys.getdents64(number, fd.to_i64(), mut buf, size)? } catch {
+            std.os.Errno { code } => {
+                if code != EINTR { fail std.os.Errno { code } }
+                if std.perf.now_ns() >= deadline { fail std.os.Errno { code: ETIMEDOUT } }
+                continue
+            }
+        }
+        if n == 0 { return }
+        let end = n.to_u64()
+        let at: u64 = 0
+        let b: [u8] = buf.view_of()
+        while at < end {
+            // struct linux_dirent64 { u64 d_ino; i64 d_off; u16 d_reclen; u8 d_type; char d_name[]; }
+            let next = at + std.bytes.load_u16_le(b, at + 16).to_u64()
+            let kind = b[at + 18]
+            let from = at + 19
+            let to = std.bytes.find_byte(b, from, next, 0)
+            at = next
+            if to == from || (b[from] == '.' && (to == from + 1 || (to == from + 2 && b[from + 1] == '.'))) { continue }
+            if kind == DT_DIR {
+                l.subs.push(b[from..to].to_vec())
+                continue
+            }
+            let st = std.sys.zero_stat()
+            if Sys.fstatat(fd, b[from..to + 1], mut st, AT_SYMLINK_NOFOLLOW) != 0 { continue }
+            note_stat(mut l, b[from..to], st, min)
+        }
+    }
+}
+
+priv fn note_stat(mut l: Listing, name: [u8], st: std.sys.CStat, min: u64) {
+    if stat_is_dir(st) { l.subs.push(name.to_vec()) } else { note_file(mut l, name, stat_alloc(st), std.sys.stat_ino(st), stat_nlink(st), std.sys.stat_mtime(st).sec, min) }
+}
+
+/// For a filesystem that can't list in bulk.
+priv fn slow_list(path: str, mut l: Listing, min: u64) needs { Sys, std.sys.Fs } {
+    let all = std.sys.Fs.list(path) ?? []
+    for e in all { if lstat_path(join(path, e.name)) is .Some(st) { note_stat(mut l, std.bytes.of_str(e.name), st, min) } }
+}
+
+/// Visits one folder: lists it, and puts those in it on `stack`.
+priv fn visit(w: Walk, seen: std.sync.Mutex<Seen>, meter: Meter, me: u64, thread: u64, j: Job, mut buf: Vec<u8>, mut l: Listing, mut stack: Vec<Job>, mut out: Found) needs { Sys, std.sys.Fs } {
+    let rec = Rec { id: j.id, up: j.up, name: std.text.from_utf8_lossy(j.path.view_of()[if j.id == 0 { 0 } else { j.leaf }..j.path.len() - 1]), kind: j.kind, inside: j.inside }
+    let path = shown(j)
+    let suspect = known_gated(path) || (w.any_blocked.load(.Acquire) && seen.with { mut s => s.risky.contains(parent(path)) })
+    let deadline = std.perf.now_ns() + (if suspect { SUSPECT_TIMEOUT } else { OPEN_TIMEOUT })
+    l.reset()
+    w.until[me].store(deadline, RELAXED)
+    w.guarded[me].store(thread, .Release)
+    let fd: i32 = -1
+    let got = try {
+        fd = open_dir(w, j, deadline)?
+        list_dir(w, j, fd, deadline, mut buf, mut l, out.top.min)?
+    }
+    w.guarded[me].store(0, .Release)
+    let_go(w, j.dir)
+    match got {
+        .Err(e) => {
+            if fd >= 0 { shut(w, fd) }
+            if e.code == ETIMEDOUT { note_blocked(w, seen, path, mut out) } else if e.code == std.os.EACCES || e.code == std.os.EPERM {
+                out.denied += 1
+                if out.denied_paths.len() < 200 { out.denied_paths.push(path.clone()) }
+            }
+            out.recs.push(move rec)
+        }
+        .Ok(.OtherFs) => {
+            shut(w, fd)
+            out.skipped.push(path.clone())
+            out.recs.push(move rec)
+        }
+        .Ok(.Ignored) => {
+            shut(w, fd)
+            out.recs.push(move rec)
+        }
+        .Ok(.Ok(dev)) => {
+            out.dirs += 1
+            for f in l.big { offer(mut out.top, BigFile { path: join(path, f.name), size: f.alloc, mtime: f.mtime }) }
+            if !l.linked.is_empty() {
+                // Each file counts where one of its names is met first.
+                let fresh = seen.with { mut s => [s.links.insert(Inode { dev, ino: f.ino }) for f in l.linked] }
+                for i in 0..fresh.len() {
+                    if !fresh[i] { continue }
+                    l.size += l.linked[i].alloc
+                    offer(mut out.top, BigFile { path: join(path, l.linked[i].name), size: l.linked[i].alloc, mtime: l.linked[i].mtime })
+                }
+            }
+            let _ = meter.files.fetch_add(l.files, RELAXED)
+            let _ = meter.bytes.fetch_add(l.size, RELAXED)
+            rec.size = l.size
+            rec.files = l.files
+            rec.newest = l.newest
+            rec.venv = l.flags.pyvenv
+            rec.inside = j.inside || rec.venv
+            let n = l.subs.len()
+            if n == 0 {
+                shut(w, fd)
+                out.recs.push(move rec)
+                return
+            }
+            // Close to the limit on open files, children fall back to absolute paths.
+            let keep = fd.to_u64() < w.holds.len() && w.open_fds.load(RELAXED) < w.fd_budget
+            if keep { w.holds[fd.to_u64()].store(n.to_u32(), .Release) } else { shut(w, fd) }
+            let first = w.next_id.fetch_add(n, RELAXED)
+            let _ = w.pending.fetch_add(n, .AcqRel)
+            let base = j.path.len() - 1
+            for i in 0..n {
+                let name: [u8] = l.subs[i].view_of()
+                let full = Vec.with_capacity(base + name.len() + 2)
+                full.append_copy(j.path)
+                full.truncate(base)
+                if base > 0 && full[base - 1] != '/' { full.push('/') }
+                let leaf = full.len()
+                full.append_copy(l.subs[i])
+                full.push(0)
+                let kind: Option<ArtifactKind> = if rec.inside { .None } else { classify(std.text.from_utf8_lossy(name), l.flags) }
+                stack.push(Job { id: first + i, up: j.id, dir: if keep { fd } else { -1 }, path: move full, leaf, kind, inside: rec.inside || kind.is_some() })
+            }
+            out.recs.push(move rec)
+        }
+    }
+}
+
+/// Remembers that `path` never answered, so its siblings are opened less patiently.
+priv fn note_blocked(w: Walk, seen: std.sync.Mutex<Seen>, path: str, mut out: Found) {
+    seen.with { mut s => { let _ = s.risky.insert(parent(path).clone()) } }
+    w.any_blocked.store(true, .Release)
+    out.blocked_paths.push(path.clone())
+}
+
+/// One worker: visits folders until there are none left anywhere.
+priv fn work(w: Walk, seen: std.sync.Mutex<Seen>, jobs: std.sync.Channel<Job>, stop: std.sync.WaitFlag, meter: Meter, me: u64, top: u64) -> Found needs { Sys, std.sys.Fs } {
+    let out = Found { top: Top { cap: top } }
+    let buf = Vec.filled(256 * 1024, 0u8)
+    let l = Listing {}
+    let stack: Vec<Job> = []
+    let thread = Sys.pthread_self()
+    loop {
+        if stack.is_empty() {
+            let _ = w.idle.fetch_add(1, RELAXED)
+            let got = try jobs.recv()
+            let _ = w.idle.fetch_sub(1, RELAXED)
+            match move got {
+                .Ok(j) => stack.push(move j),
+                .Err(_) => break,
+            }
+        }
+        let j = stack.pop() ?? { break }
+        visit(w, seen, meter, me, thread, j, mut buf, mut l, mut stack, mut out)
+        // The oldest are nearest the root, so likely the most work.
+        while stack.len() > 1 && w.idle.load(RELAXED) > jobs.len() {
+            let given = stack.swap_remove(0) ?? { break }
+            let _ = jobs.send(move given)
+        }
+        if w.pending.fetch_sub(1, .AcqRel) == 1 {
+            jobs.close()
+            stop.notify_all()
+        }
+    }
+    trim_top(mut out.top)
+    out
+}
+
+/// Walks `root`, an absolute path of a folder.
+pub fn scan(root: str, o: ScanOpts, meter: Meter) -> ScanResult needs { Sys, Handler, std.sys.Fs, std.tasks.Tasks } {
+    let start = std.perf.now_ns()
+    let budget = raise_fd_limit()
+    catch_alarm()
+    let threads = std.num.clamp(o.threads, 1, 200)
+    let w = Walk {
+        root_dev: if stat_path(root) is .Some(st) { stat_dev(st) } else { 0 },
+        one_fs: o.one_fs,
+        fd_budget: budget,
+        mounts: mount_points(),
+        next_id: std.sync.Atomic.new(1u64),
+        pending: std.sync.Atomic.new(1u64),
+        idle: std.sync.Atomic.new(0u64),
+        open_fds: std.sync.Atomic.new(0u64),
+        any_blocked: std.sync.Atomic.new(false),
+        holds: [std.sync.Atomic.new(0u32) for _ in 0..budget + 256],
+        guarded: [std.sync.Atomic.new(0u64) for _ in 0..threads],
+        until: [std.sync.Atomic.new(0u64) for _ in 0..threads],
+    }
+    let seen = std.sync.Mutex.new(Seen { links: Set.new(), risky: Set.new() })
+    let done: std.sync.Mutex<Vec<Found>> = std.sync.Mutex.new([])
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+    let stop = std.sync.WaitFlag.new()
+    let _ = jobs.send(Job { id: 0, up: 0, dir: -1, path: cstr(root), leaf: 0, kind: .None, inside: false })
+    scope {
+        let watcher = fork { watch(w.guarded, w.until, stop) }
+        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for i in 0..threads {
+            workers.push_linear(fork {
+                let found = work(w, seen, jobs, stop, meter, i, std.num.max(o.top, 1))
+                done.with { mut all => all.push(move found) }
+            })
+        }
+        workers.drain_with { move t => std.tasks.Task.join_ok(move t) }
+        std.tasks.Task.join_ok(move watcher)
+    }
+    std.sync.Channel.release(move jobs)
+    std.sync.WaitFlag.close(move stop)
+    let _ = std.sync.Mutex.into_inner(move seen)
+    let all = std.sync.Mutex.into_inner(move done)
+    gather_up(root, o, move all, start)
+}
+
+/// Puts together what the workers found.
+priv fn gather_up(root: str, o: ScanOpts, move all: Vec<Found>, start: u64) -> ScanResult {
+    let recs: Vec<Rec> = []
+    let top = Top { cap: std.num.max(o.top, 1) }
+    let stats = Stats {}
+    for f in move all {
+        stats.dirs += f.dirs
+        stats.denied += f.denied
+        stats.blocked += f.blocked_paths.len()
+        recs.append_move(move f.recs)
+        top.all.append_move(move f.top.all)
+        stats.denied_paths.append_move(move f.denied_paths)
+        stats.blocked_paths.append_move(move f.blocked_paths)
+        stats.skipped_mounts.append_move(move f.skipped)
+    }
+    stats.denied_paths.truncate(200)
+    stats.blocked_paths.truncate(200)
+    trim_top(mut top)
+    // Every number was given out once and visited once, so a record's place is its number.
+    recs.sort_unstable_by { a, b => a.id.cmp(b.id) }
+    let n = recs.len()
+    // Newest mtime of the project a folder is, leaving out build output and dependencies.
+    let project: Vec<i64> = [r.newest for r in recs]
+    let i = n
+    while i > 1 {
+        i -= 1
+        let (up, size, files, newest) = (recs[i].up, recs[i].size, recs[i].files, recs[i].newest)
+        recs[up].size += size
+        recs[up].files += files
+        if newest > recs[up].newest { recs[up].newest = newest }
+        if recs[i].kind.is_none() && !recs[i].venv && newest > project[up] { project[up] = newest }
+    }
+    let artifacts: Vec<Artifact> = []
+    for k in 1..n {
+        let up = recs[k].up
+        if recs[up].inside || recs[k].size == 0 { continue }
+        let kind = recs[k].kind ?? (if recs[k].venv { ArtifactKind.PythonVenv } else { continue })
+        artifacts.push(Artifact { kind, path: path_of(recs, k), size: recs[k].size, project_newest: project[up] })
+    }
+    artifacts.sort_by { a, b => if a.size == b.size { path_order(a.path, b.path) } else { b.size.cmp(a.size) } }
+    // The big ones, those of one parent together and the biggest first.
+    let big: Vec<u64> = [k for k in 1..n if recs[k].size >= o.prune_min]
+    big.sort_unstable_by { a, b =>
+        let (x, y): (view Rec, view Rec) = (recs[a], recs[b])
+        if x.up != y.up { x.up.cmp(y.up) } else if x.size != y.size { y.size.cmp(x.size) } else { std.text.cmp(x.name, y.name) }
+    }
+    let first: Map<u64, u64> = Map.new()
+    for k in 0..big.len() { if k == 0 || recs[big[k - 1]].up != recs[big[k]].up { first.insert(recs[big[k]].up, k) } }
+    stats.files = if n > 0 { recs[0].files } else { 0 }
+    stats.seconds = (std.perf.now_ns() - start).to_f64() / 1e9
+    ScanResult { root: grow(recs, big, first, 0), largest_files: move top.all, artifacts: move artifacts, stats: move stats }
+}
+
+priv fn path_of(recs: Vec<Rec>, id: u64) -> str {
+    let parts: Vec<str> = []
+    let at = id
+    while at != 0 {
+        parts.push(recs[at].name.clone())
+        at = recs[at].up
+    }
+    let path = recs[0].name.clone()
+    while (try parts.pop()).ok() is .Some(name) { path = join(path, name) }
+    path
+}
+
+priv fn grow(recs: Vec<Rec>, big: Vec<u64>, first: Map<u64, u64>, id: u64) -> Node {
+    let children: Vec<Node> = []
+    if first.lookup(id) is .Some(from) {
+        let k = from
+        while k < big.len() && recs[big[k]].up == id {
+            children.push(grow(recs, big, first, big[k]))
+            k += 1
+        }
+    }
+    Node { name: recs[id].name.clone(), size: recs[id].size, files: recs[id].files, newest: recs[id].newest, children: move children }
+}
+
+/// Finds the node for an absolute path below `root`, whose path is `root_path`.
+pub fn Node.find(root: Node, root_path: str, target: str) -> Option<view Node> {
+    let .Some(rest) = below(target, root_path) else { return .None }
+    let all = names(rest)
+    find_in(root, all, 0)
+}
+
+priv fn find_in(n: Node, all: Vec<str>, at: u64) -> Option<view Node> from { n } {
+    if at == all.len() { return .Some(n) }
+    for i in 0..n.children.len() { if n.children[i].name == all[at] { return find_in(n.children[i], all, at + 1) } }
+    .None
+}
+
+/// One line of Linux's /proc/self/mountinfo.
+pub struct Mount { pub at: str, pub device: str, pub fstype: str }
+
+pub fn read_mounts() -> Vec<Mount> needs { std.sys.Fs } {
+    if is_mac() { return [] }
+    let text = std.sys.Fs.read_text("/proc/self/mountinfo") ?? ""
+    let all: Vec<Mount> = []
+    for l in text.lines() {
+        let halves = l.split(" - ")
+        if halves.len() < 2 { continue }
+        let (pre, post) = (halves[0].split(" "), halves[1].split(" "))
+        if pre.len() < 5 || post.is_empty() { continue }
+        all.push(Mount { at: unescape(pre[4]), device: if post.len() > 1 { unescape(post[1]) } else { "" }, fstype: post[0].clone() })
+    }
+    all
+}
+
+priv fn mount_points() -> Set<str> needs { std.sys.Fs } {
+    let all: Set<str> = Set.new()
+    for m in read_mounts() { let _ = all.insert(m.at.clone()) }
+    all
+}
+
+/// mountinfo escapes space, tab, newline and backslash as \ooo octal.
+pub fn unescape(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '\\' && i + 3 < b.len() && is_octal(b[i + 1]) && is_octal(b[i + 2]) && is_octal(b[i + 3]) {
+            out.push((b[i + 1] - '0') * 64 + (b[i + 2] - '0') * 8 + (b[i + 3] - '0'))
+            i += 4
+        } else {
+            out.push(b[i])
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn is_octal(c: u8) -> bool { c >= '0' && c <= '7' }

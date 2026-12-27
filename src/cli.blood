@@ -1,0 +1,409 @@
+/// The command line: options, help and how mistakes in it are explained.
+namespace sleuth
+
+pub const VERSION: str = "0.1.2" // x-release-please-version
+
+pub struct Args {
+    pub path: Option<str> = .None
+    pub show: Opts = Opts {}
+    pub script: Option<str> = .None
+    pub json: bool = false
+    pub actions: bool = false
+    pub no_color: bool = false
+    pub cross_mounts: bool = false
+    pub no_system: bool = false
+    pub no_nix: bool = false
+    pub threads: Option<u64> = .None
+    pub bench: bool = false
+}
+
+/// What the command line asks for.
+pub enum Asked {
+    Run { args: Args }
+    /// Text to print, instead of a report.
+    Help { long: bool }
+    Version
+    /// A mistake, explained.
+    Wrong { text: str }
+}
+
+/// One option: its letter, its name, and what its value is called (nothing: it takes none).
+priv struct Flag { letter: str = "", name: str, value: str = "" }
+
+priv fn flags() -> Vec<Flag> {
+    [
+        Flag { letter: "h", name: "help" },
+        Flag { letter: "V", name: "version" },
+        Flag { letter: "d", name: "depth", value: "N" },
+        Flag { name: "min-pct", value: "PCT" },
+        Flag { letter: "n", name: "top", value: "N" },
+        Flag { name: "min-mb", value: "MB" },
+        Flag { name: "stale-days", value: "DAYS" },
+        Flag { name: "script", value: "FILE" },
+        Flag { name: "json" },
+        Flag { name: "actions" },
+        Flag { name: "no-color" },
+        Flag { name: "cross-mounts" },
+        Flag { name: "no-system" },
+        Flag { name: "no-nix" },
+        Flag { letter: "j", name: "threads", value: "N" },
+        Flag { name: "bench" },
+    ]
+}
+
+/// "--depth <N>"
+priv fn Flag.usage(f: Flag) -> str { if f.value.is_empty() { "--${f.name}" } else { "--${f.name} <${f.value}>" } }
+
+priv const USAGE: str = "[OPTIONS] [PATH]"
+
+/// A mistake with what to do about it; `c` says whether to paint.
+priv fn wrong(c: Ctx, what: str, tip: str, usage: str) -> str {
+    let o = "${red(c, bold(c, "error:"))} $what\n"
+    if !tip.is_empty() { o.push("\n  ${green(c, "tip:")} $tip\n") }
+    if !usage.is_empty() { o.push("\n${bold(c, "Usage:")} ${bold(c, "sleuth")} $usage\n") }
+    o.push("\nFor more information, try '${bold(c, "--help")}'.\n")
+    o
+}
+
+priv fn unexpected(c: Ctx, arg: str) -> str {
+    // Close to one we have?
+    if arg.starts_with("--") && arg.len() > 4 {
+        let near: Option<u64> = .None
+        let least: u64 = 3
+        let all = flags()
+        for i in 0..all.len() {
+            let d = std.text.damerau_levenshtein(arg[2..], all[i].name, 2) ?? 3
+            if d < least {
+                least = d
+                near = .Some(i)
+            }
+        }
+        if near is .Some(i) { return wrong(c, "unexpected argument '${yellow(c, arg)}' found", "a similar argument exists: '${green(c, "--${all[i].name}")}'", "${all[i].usage()} [PATH]") }
+    }
+    let tip = if arg.starts_with("-") { "to pass '${yellow(c, arg)}' as a value, use '${green(c, "-- $arg")}'" } else { "" }
+    wrong(c, "unexpected argument '${yellow(c, arg)}' found", tip, USAGE)
+}
+
+priv fn bad_value(c: Ctx, f: Flag, value: str, why: str) -> str { wrong(c, "invalid value '${yellow(c, value)}' for '${bold(c, f.usage())}': $why", "", "") }
+
+/// Why `s` isn't a whole number, or that number.
+priv fn whole(s: str) -> std.Result<u64, str> {
+    if s.is_empty() { return .Err("cannot parse integer from empty string") }
+    .Ok(std.num.parse_u64(s) catch {
+        std.Malformed { .. } => { return .Err("invalid digit found in string") }
+        std.Overflow { .. } => { return .Err("number too large to fit in target type") }
+    })
+}
+
+/// Puts an option in `a`; gives what is wrong with its value, if anything.
+priv fn set(mut a: Args, name: str, value: str) -> Option<str> {
+    if name == "script" {
+        a.script = .Some(value.clone())
+        return .None
+    }
+    if name == "min-pct" {
+        if value.is_empty() { return .Some("cannot parse float from empty string") }
+        a.show.min_pct = std.num.parse_f64(value) catch { std.Malformed { .. } => { return .Some("invalid float literal") } }
+        return .None
+    }
+    if name == "json" { a.json = true } else if name == "actions" { a.actions = true } else if name == "no-color" { a.no_color = true } else if name == "cross-mounts" { a.cross_mounts = true } else if name == "no-system" { a.no_system = true } else if name == "no-nix" { a.no_nix = true } else if name == "bench" { a.bench = true } else {
+        let n: u64 = match whole(value) {
+            .Ok(n) => n,
+            .Err(why) => { return .Some(why.clone()) }
+        }
+        match name {
+            "depth" => { a.show.depth = n }
+            "top" => { a.show.top = n }
+            "min-mb" => { a.show.min_suspect = std.u64.saturating_mul(n, 1_000_000) }
+            "stale-days" => { a.show.stale_days = n }
+            _ => { a.threads = .Some(n) }
+        }
+    }
+    .None
+}
+
+/// Reads the command line; `from_env` is SLEUTH_THREADS and `c` says whether to paint mistakes.
+pub fn parse(c: Ctx, given: Vec<str>, from_env: Option<str>) -> Asked {
+    let a = Args {}
+    let all = flags()
+    let used: Set<str> = Set.new()
+    let i: u64 = 0
+    let only_paths = false
+    while i < given.len() {
+        let arg = given[i].clone()
+        i += 1
+        if only_paths || !arg.starts_with("-") || arg == "-" {
+            if a.path.is_some() { return .Wrong { text: unexpected(c, arg) } }
+            a.path = .Some(arg)
+            continue
+        }
+        if arg == "--" {
+            only_paths = true
+            continue
+        }
+        let long = arg.starts_with("--")
+        // The letters left in -abc, or the name in --name=value.
+        let rest: str = if long { arg[2..].clone() } else { arg[1..].clone() }
+        while !rest.is_empty() {
+            let attached: Option<str> = .None
+            let at: Option<u64> = .None
+            let written = ""
+            if long {
+                let eq = rest.find("=") ?? rest.len()
+                let name = rest[..eq].clone()
+                if eq < rest.len() { attached = .Some(rest[eq + 1..].clone()) }
+                rest = ""
+                written = "--$name"
+                for k in 0..all.len() { if all[k].name == name { at = .Some(k) } }
+            } else {
+                let n: u64 = 1
+                while !rest.is_char_boundary(n) { n += 1 }
+                let letter = rest[..n].clone()
+                rest = rest[n..].clone()
+                written = "-$letter"
+                for k in 0..all.len() { if all[k].letter == letter { at = .Some(k) } }
+            }
+            let k = at ?? { return .Wrong { text: unexpected(c, written) } }
+            let f: view Flag = all[k]
+            if !f.value.is_empty() && !long && !rest.is_empty() {
+                attached = .Some(if rest.starts_with("=") { rest[1..].clone() } else { rest.clone() })
+                rest = ""
+            }
+            if f.value.is_empty() && attached is .Some(v) { return .Wrong { text: wrong(c, "unexpected value '${yellow(c, v)}' for '${bold(c, f.usage())}' found; no more were expected", "", "${f.usage()} [PATH]") } }
+            if f.name == "help" { return .Help { long } }
+            if f.name == "version" { return .Version }
+            let value = if attached is .Some(v) { v.clone() } else { "" }
+            if !f.value.is_empty() && attached.is_none() {
+                let next = if i < given.len() { given[i].clone() } else { "" }
+                if i == given.len() || is_flag(all, next) { return .Wrong { text: wrong(c, "a value is required for '${bold(c, f.usage())}' but none was supplied", "", "") } }
+                if next.starts_with("-") && next.len() > 1 { return .Wrong { text: unexpected(c, next) } }
+                value = next
+                i += 1
+            }
+            if !used.insert(f.name.clone()) { return .Wrong { text: wrong(c, "the argument '${bold(c, f.usage())}' cannot be used multiple times", "", USAGE) } }
+            if set(mut a, f.name, value) is .Some(why) { return .Wrong { text: bad_value(c, f, value, why) } }
+        }
+    }
+    if a.threads.is_none() && from_env is .Some(v) { if set(mut a, "threads", v) is .Some(why) { return .Wrong { text: bad_value(c, all[14], v, why) } } }
+    if a.json && a.actions { return .Wrong { text: wrong(c, "the argument '${bold(c, "--json")}' cannot be used with '${bold(c, "--actions")}'", "", "--json [PATH]") } }
+    .Run { args: move a }
+}
+
+priv fn is_flag(all: Vec<Flag>, s: str) -> bool {
+    if s == "--" { return true }
+    for f in all {
+        if s.starts_with("--") { if s == "--${f.name}" || s.starts_with("--${f.name}=") { return true } } else if !f.letter.is_empty() && s.starts_with("-${f.letter}") { return true }
+    }
+    false
+}
+
+priv const SUMMARY: str = r#"
+Find out what's eating your disk, fast. Read-only: it never deletes anything
+
+Usage: sleuth [OPTIONS] [PATH]
+
+Arguments:
+  [PATH]  Folder to investigate [default: ~]. "/" scans the whole disk
+
+Options:
+  -h, --help     Print help (see more with '--help')
+  -V, --version  Print version
+
+What to show:
+  -d, --depth <N>          Folder tree depth to show [default: 3]
+      --min-pct <PCT>      Hide folders smaller than this % of the total [default: 1]
+  -n, --top <N>            How many of the largest files to list [default: 15]
+      --min-mb <MB>        Hide suspects and leftover groups smaller than this [default: 100]
+      --stale-days <DAYS>  Flag projects untouched for this long as stale [default: 90]
+
+Output:
+      --script <FILE>  Write every suggestion to a shell script, with every action commented out
+      --json           Print the full report as JSON
+      --actions        Print only the suggested actions, one JSON object per line (NDJSON)
+      --no-color       Plain text without colors (also honors NO_COLOR)
+
+Scanning:
+      --cross-mounts  Also descend into other mounted filesystems
+      --no-system     Skip system checks (snapshots, other volumes, swap)
+      --no-nix        Skip the Nix store analysis
+  -j, --threads <N>   Worker threads [default: 4 on macOS; 2 × CPU cores, at least 16, on Linux]. Find the best with --bench [env: SLEUTH_THREADS={env}]
+      --bench         Time the scan of PATH at several thread counts and recommend the fastest -j
+"#
+
+priv const DETAILS: str = r#"
+Find out what's eating your disk, fast. Read-only: it never deletes anything.
+
+sleuth walks a folder, shows where the space went, picks out the known space hogs, rates how safe each is to reclaim, and prints the exact command to run if you choose to.
+
+Usage: sleuth [OPTIONS] [PATH]
+
+Arguments:
+  [PATH]
+          Folder to investigate [default: ~]. "/" scans the whole disk
+
+Options:
+  -h, --help
+          Print help (see a summary with '-h')
+
+  -V, --version
+          Print version
+
+What to show:
+  -d, --depth <N>
+          Folder tree depth to show
+          
+          [default: 3]
+
+      --min-pct <PCT>
+          Hide folders smaller than this % of the total
+          
+          [default: 1]
+
+  -n, --top <N>
+          How many of the largest files to list
+          
+          [default: 15]
+
+      --min-mb <MB>
+          Hide suspects and leftover groups smaller than this
+          
+          [default: 100]
+
+      --stale-days <DAYS>
+          Flag projects untouched for this long as stale
+          
+          [default: 90]
+
+Output:
+      --script <FILE>
+          Write every suggestion to a shell script, with every action commented out
+
+      --json
+          Print the full report as JSON
+
+      --actions
+          Print only the suggested actions, one JSON object per line (NDJSON)
+
+      --no-color
+          Plain text without colors (also honors NO_COLOR)
+
+Scanning:
+      --cross-mounts
+          Also descend into other mounted filesystems
+
+      --no-system
+          Skip system checks (snapshots, other volumes, swap)
+
+      --no-nix
+          Skip the Nix store analysis
+
+  -j, --threads <N>
+          Worker threads [default: 4 on macOS; 2 × CPU cores, at least 16, on Linux]. Find the best with --bench
+          
+          [env: SLEUTH_THREADS={env}]
+
+      --bench
+          Time the scan of PATH at several thread counts and recommend the fastest -j
+"#
+
+priv const EXAMPLES: str = r#"
+Examples:
+  sleuth                      Investigate your home folder
+  sleuth /                    {whole}
+  sleuth ~/code               Drill into one folder
+  sleuth -d 5 --min-pct 0.5   Deeper, finer folder tree
+  sleuth --script clean.sh    Every suggestion as a script, all lines commented out
+  sleuth --actions            One JSON object per suggestion, per line (for agents and scripts)
+  sleuth --json | jq '.suspects[] | {label, size}'
+  sleuth --json | jq '.nix.pins[] | {label, unique_bytes}'
+"#
+
+priv const MORE: str = r#"
+Reading the report:
+  WHERE IT IS         Folder tree, largest first. Sizes are on-disk bytes, like du (decimal GB)
+  SUSPECTS            Known space hogs (caches, containers, package managers, app data)
+  PROJECT LEFTOVERS   node_modules, target/, bin/obj, venvs… flagged stale when the project is idle
+  LARGEST FILES       Biggest single files, with what they probably are
+  OUTSIDE THE WALK    Space a folder walk can't see: {outside}
+  NIX STORE           If /nix exists: what keeps store paths alive (old generations, result links,
+                      direnv caches, running processes) and how much each would free on its own
+
+Safety tags:
+  SAFE     Regenerates on its own (caches, build output). Clearing it costs a re-download or rebuild
+  REVIEW   Probably reclaimable, but look first (Downloads, container images, VMs, old toolchains)
+  YOURS    Your data. Shown so you know where the space is
+
+For agents and scripts:
+  --actions prints one JSON object per line: {id, kind, label, path, bytes, safety, command,
+  needs_sudo, stale, note}, SAFE first then largest first. --json is the full report with the
+  same list under .actions (schema_version 1). Errors go to stderr; with --json/--actions
+  they're a JSON object {"error": …, "path": …}. Exit codes: 0 ok, 1 couldn't write --script,
+  2 bad path or arguments. sleuth never deletes, and every command is a suggestion.
+
+Tips:
+  • sleuth never deletes. Commands it prints are suggestions you run yourself.
+{access}
+  • Re-run on any folder from the tree to drill in. It's fast enough to just ask again.
+"#
+
+priv const MAC_ACCESS: str = r#"
+  • Seeing "N folders were unreadable" or "never answered"? Give your terminal
+    Full Disk Access: System Settings › Privacy & Security › Full Disk Access
+    Without it macOS hides folders like Mail and ~/.Trash, and app containers
+    (~/Library/Containers, ~/Library/Group Containers) never finish opening: sleuth
+    gives up on them after a moment and says so, instead of hanging.
+  • sudo sleuth / also counts root-only folders; ~ still means your home.
+"#
+
+priv const LINUX_ACCESS: str = r#"
+  • sudo sleuth / also counts root-only folders (/var/lib/docker, journals) and every
+    process's deleted-but-open files; ~ still means your home.
+  • Other mounts (a separate /home, /boot) are skipped unless you pass --cross-mounts.
+    btrfs subvolumes of the same filesystem (Fedora's default layout) are walked.
+"#
+
+/// The help; `from_env` is SLEUTH_THREADS.
+pub fn help(c: Ctx, long: bool, from_env: Option<str>) -> str {
+    let o = (if long { DETAILS } else { SUMMARY }).trim().replace("{env}", from_env ?? "")
+    o.push("\n\n")
+    o.push(EXAMPLES.trim().replace("{whole}", if is_mac() { "The whole Mac (apps, /Library, /private/var, other users)" } else { "The whole root filesystem (/usr, /var, /opt, /nix, other users)" }))
+    if long {
+        let outside = if is_mac() { "other volumes (swap, Preboot), snapshots, unreadable folders, app containers macOS won't open" } else { "deleted files still held open, other mounts, unreadable folders" }
+        let access = if is_mac() { MAC_ACCESS } else { LINUX_ACCESS }
+        o.push("\n\n")
+        o.push(MORE.trim().replace("{outside}", outside).replace("{access}", std.text.trim_bytes(access) { b => b == '\n' }))
+    } else { o.push("\n\nMore detail: sleuth --help") }
+    if !c.color { return "$o\n" }
+    let out = ""
+    let options = true
+    for l in o.split("\n") {
+        if l == "Examples:" { options = false }
+        out.push(painted(c, l, options))
+        out.push("\n")
+    }
+    out
+}
+
+/// A line of help with its headings and options in bold.
+priv fn painted(c: Ctx, l: str, options: bool) -> str {
+    if l.starts_with("Usage: ") { return "${heading("Usage:")} ${bold(c, "sleuth")} $USAGE" }
+    if !l.starts_with(" ") && l.ends_with(":") { return heading(l) }
+    let at: u64 = 0
+    while at < l.len() && l.byte(at) == ' ' { at += 1 }
+    if !options || at == 0 { return l.clone() }
+    let out = l[..at].clone()
+    while at < l.len() && l.byte(at) == '-' {
+        let end = at
+        while end < l.len() && l.byte(end) != ' ' && l.byte(end) != ',' { end += 1 }
+        out.push(bold(c, l[at..end].clone()))
+        at = end
+        if at + 1 < l.len() && l.byte(at) == ',' {
+            out.push(", ")
+            at += 2
+        }
+    }
+    out.push(l[at..])
+    out
+}
+
+priv fn heading(s: str) -> str { "\u{1b}[1;4m$s\u{1b}[0m" }

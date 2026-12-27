@@ -1,0 +1,189 @@
+namespace sleuth
+
+const MB: u64 = 1_000_000
+const NOW: i64 = 1_800_000_000
+
+fn someone(home: str) -> Ctx { Ctx { home: .Some(home.clone()), now: NOW } }
+
+fn node(name: str, size: u64, move children: Vec<Node>) -> Node { Node { name: name.clone(), size, files: 1, children: move children } }
+
+fn big(path: str) -> BigFile { BigFile { path: path.clone(), size: 500 * MB, mtime: NOW - 5 * 86400 } }
+
+fn leftover(kind: ArtifactKind, path: str) -> Artifact { Artifact { kind, path: path.clone(), size: 2000 * MB, project_newest: NOW - 5 * 86400 } }
+
+fn built(move root: Node, home: str, move files: Vec<BigFile>, move artifacts: Vec<Artifact>) -> Built needs { Sys, std.sys.Fs } {
+    let path = root.name.clone()
+    build(someone(home), ScanResult { root: move root, largest_files: move files, artifacts: move artifacts, stats: Stats {} }, path, .None, .None, .None, Opts { top: 50 })
+}
+
+fn built_of(move files: Vec<BigFile>, move artifacts: Vec<Artifact>) -> Built needs { Sys, std.sys.Fs } { built(node("/", 9000 * MB, []), "/home/u", move files, move artifacts) }
+
+/// Everything sleuth can print for a report: --actions, --json, --script and the text.
+fn outputs(b: Built, home: str) -> str {
+    let c = someone(home)
+    let o = ""
+    for a in b.report.actions {
+        o.push(std.json.encode(a))
+        o.push("\n")
+    }
+    o.push(std.json.encode_pretty(b.report))
+    o.push("\n")
+    o.push(script(c, b))
+    o.push(text(c, b.report))
+    o
+}
+
+/// How many lines in any output suggest a command on `path`, as quoted. Every such command quotes the path.
+fn commands_on(b: Built, home: str, path: str) -> u64 {
+    let n: u64 = 0
+    for l in outputs(b, home).split("\n") {
+        let plain = l.replace("\\\"", "\"")
+        for c in ["rm", "rm -rf", "--manifest-path", "git -C"] { if plain.contains("$c \"$path") { n += 1 } }
+    }
+    n
+}
+
+test "nothing suggests deleting from the nix store" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, Sys } {
+        let all = [leftover(k, "/nix/store/abc-pkg-1.0/${k.label()}") for k in artifact_kinds()]
+        let b = built_of([big("/nix/store/abc-pkg-1.0/bin/big")], move all)
+        assert commands_on(b, "/home/u", "/nix/store/") == 0
+        assert b.report.artifacts.is_empty()
+        assert b.report.reclaimable_safe == 0
+        assert b.report.reclaimable_review == 0
+        // The file is still shown, with the reason there is no command for it.
+        assert b.report.largest_files.len() == 1
+        assert (b.report.largest_files[0].hint ?? "").contains("Nix")
+    }
+}
+
+test "a suspect in the nix store is not suggested" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, Sys } {
+        let b = built(node("/nix/store/abc-home", 800 * MB, [node(".gradle", 800 * MB, [node("caches", 800 * MB, [])])]), "/nix/store/abc-home", [], [])
+        assert b.report.suspects.is_empty()
+        assert b.report.actions.is_empty()
+        assert b.report.reclaimable_safe == 0
+    }
+}
+
+test "paths outside the nix store still get commands" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, Sys } {
+        let home = node("/srv/u", 800 * MB, [node(".gradle", 800 * MB, [node("caches", 800 * MB, [])])])
+        let b = built(move home, "/srv/u", [big("/nix/storefront/big")], [leftover(.NodeModules, "/srv/web/node_modules")])
+        let cmds = [a.command.clone() for a in b.report.actions]
+        for want in ["rm -rf \"$$HOME/.gradle/caches\"", "rm -rf \"/srv/web/node_modules\"", "rm \"/nix/storefront/big\""] { assert cmds.contains(want) }
+        assert b.report.reclaimable_safe == 2800 * MB
+    }
+}
+
+test "git data is listed but never deleted" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, Sys } {
+        let sha = "be42b1b0f8eac85657952ee35ba6b3a3be31e4d1"
+        let paths = [
+            // ordinary repository, submodule, LFS
+            "/home/v/code/scoot/.git/objects/pack/pack-$sha.pack",
+            "/home/v/code/scoot/.git/modules/lib/objects/pack/pack-$sha.idx",
+            "/home/v/code/scoot/.git/lfs/objects/be/42/$sha",
+            // bare: no .git anywhere in the path
+            "/home/v/.cargo/git/db/rune-c9b805e9ed8a3730/objects/pack/pack-$sha.pack",
+            "/srv/git/site.git/objects/${sha[..2]}/${sha[2..]}",
+            "/srv/git/site.git/objects/pack/tmp_pack_x1Y2z3",
+        ]
+        let b = built_of([big(p) for p in paths], [])
+        assert b.report.largest_files.len() == paths.len()
+        for i in 0..paths.len() {
+            assert commands_on(b, "/home/u", paths[i]) == 0
+            assert (b.report.largest_files[i].hint ?? "").contains("Git")
+        }
+        assert b.report.actions.is_empty()
+    }
+}
+
+test "a bare repository is recognised by its contents" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, Sys } {
+        let t = std.r#test.TempDir.keep(std.r#test.TempDir.new()?)
+        defer { std.sys.Fs.remove_tree(t) ?? () }
+        for d in ["objects", "refs"] { std.sys.Fs.create_dir(join(t, d))? }
+        std.sys.Fs.write(join(t, "HEAD"), std.bytes.of_str("ref: refs/heads/main\n"))?
+        let owned = [join(t, "packed-refs"), join(t, "lfs/objects/be/42/be42")]
+        // git worktree add main, run inside a bare clone, puts an ordinary checkout there.
+        let checkout = join(t, "main/video.mov")
+        let modules = join(t, "main/node_modules")
+        let b = built_of([big(owned[0]), big(owned[1]), big(checkout)], [leftover(.NodeModules, modules)])
+        for p in owned { assert commands_on(b, "/home/u", p) == 0 }
+        assert commands_on(b, "/home/u", checkout) > 0
+        assert commands_on(b, "/home/u", modules) > 0
+    }
+}
+
+test "a submodule named like an artifact is not a leftover" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, Sys } {
+        // Its repository lives in .git/modules/<path>; seen when scanning from inside .git.
+        let p = "/srv/web/.git/modules/node_modules"
+        let b = built_of([], [leftover(.NodeModules, p)])
+        assert commands_on(b, "/home/u", p) == 0
+        assert b.report.reclaimable_safe == 0
+    }
+}
+
+test "files that only look a bit like git data still get a command" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, Sys } {
+        let paths = ["/srv/pack-1.pack", "/srv/game/objects/pack/scene.bin", "/srv/game/objects/ab/mesh.bin", "/srv/x.git.tar"]
+        let b = built_of([big(p) for p in paths], [])
+        for p in paths { assert commands_on(b, "/home/u", p) > 0 }
+    }
+}
+
+test "a large git history still suggests git gc" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, Sys } {
+        let b = built_of([], [leftover(.GitRepo, "/srv/code/scoot/.git")])
+        assert b.report.actions[0].command == "git -C \"/srv/code/scoot\" gc --prune=now"
+    }
+}
+
+// A path can hold a newline, and what follows it must not become a live line of the script.
+test "a newline in a path never leaves the script's comments" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, Sys } {
+        for nl in ["\n", "\r"] {
+            let evil = "x${nl}rm -rf /${nl}"
+            let home = "/srv/${evil}home"
+            let root = node(home, 800 * MB, [node(".gradle", 800 * MB, [node("caches", 800 * MB, [])])])
+            let b = built(move root, "/elsewhere", [big("/srv/${evil}big.iso"), big("/srv/${evil}site/.git/objects/pack/pack-1.pack")], [leftover(.NodeModules, "/srv/${evil}web/node_modules")])
+            let s = script(someone(home), b)
+            let live = [l.clone() for l in s.replace("\r", "\n").split("\n") if !l.is_empty() && !l.starts_with("#")]
+            assert live == ["set -euo pipefail"]
+            assert b.report.actions.len() == 2
+            for a in b.report.actions { assert !a.command.contains(nl) }
+        }
+    }
+}
+
+// Nix sets every mtime to 1; other tools use 0, or 1980 (the oldest date a zip can hold).
+test "a placeholder mtime is neither an age nor stale" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, Sys } {
+        let dates: [i64; 4] = [0, 1, 86_400, 315_532_800]
+        for mtime in dates {
+            let b = built_of([BigFile { mtime, ..big("/srv/copied-from-store.bin") }], [Artifact { project_newest: mtime, ..leftover(.NodeModules, "/srv/web/node_modules") }])
+            assert b.report.artifacts[0].stale_count == 0
+            assert b.report.artifacts[0].stale_bytes == 0
+            assert !b.report.artifacts[0].items[0].stale
+            for a in b.report.actions { assert a.stale.is_none() }
+            let o = outputs(b, "/home/u")
+            assert !o.contains("y ago")
+            assert !o.contains("untouched")
+        }
+    }
+}
+
+test "a real old mtime is still stale" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, Sys } {
+        let b = built_of([], [Artifact { project_newest: NOW - 730 * 86400, ..leftover(.NodeModules, "/srv/web/node_modules") }])
+        assert b.report.artifacts[0].stale_count == 1
+        assert b.report.actions[0].stale == .Some(true)
+        assert b.report.actions[0].note == "project touched 2.0y ago"
+    }
+}
+
+test "the children of a suspect are pairs in JSON" {
+    assert std.json.encode(TopChild { name: "a\"b", size: 12 }) == "[\"a\\\"b\",12]"
+}

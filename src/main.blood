@@ -1,0 +1,190 @@
+/// Finds out what's eating your disk, fast. Read-only: it never deletes anything.
+namespace sleuth
+
+/// An error for scripts, its keys in order.
+@derive(std.Json)
+priv struct Failure { error: str, exit_code: u8, path: str }
+
+@derive(Copy, std.Json)
+priv struct Timing { seconds: f64, threads: u64 }
+
+@derive(std.Json)
+priv struct Timings { cores: u64, files: u64, recommended_threads: u64, results: Vec<Timing>, root: str }
+
+/// Prints an error the way the caller can read it; gives the exit code.
+priv fn failed(machine: bool, code: u8, path: str, why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(if machine { std.json.encode(Failure { error: why.clone(), exit_code: code, path: path.clone() }) } else { "sleuth: $path: $why" })
+    code
+}
+
+/// Prints to stdout, unless whoever reads it has gone.
+priv fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(text) ?? () }
+
+/// The invoking user's home, even under sudo.
+priv fn find_home() -> Option<str> needs { Sys, std.sys.Env } {
+    if Sys.geteuid() == 0 && std.sys.Env.var("SUDO_USER") is .Some(user) { if account_home(user) is .Some(home) { return .Some(home) } }
+    std.sys.Env.var("HOME")
+}
+
+/// Shows on stderr how far the walk is, until `done`.
+priv fn progress(meter: Meter, done: std.sync.WaitFlag) needs { std.sys.Stdio } {
+    let start = std.perf.now_ns()
+    while !done.wait_timeout(100_000_000) {
+        let secs = (std.perf.now_ns() - start).to_f64() / 1e9
+        std.sys.Stdio.write_err_bytes("\r\u{1b}[2K  scanning… ${meter.files.load(.Relaxed)} files · ${human(meter.bytes.load(.Relaxed))} · ${fixed(secs, 1)}s") ?? ()
+    }
+    std.sys.Stdio.write_err_bytes("\r\u{1b}[2K") ?? ()
+}
+
+/// Lets `workers` threads run at once: by default Blood runs one per CPU, and ours mostly wait
+/// for the disk. Has to come before the first fork.
+priv fn widen(workers: u64, cores: u64) needs { Sys } { let _ = Sys.setenv(b"BLOOD_THREADS\0", cstr("${std.num.max(workers, cores)}"), 1) }
+
+/// Seconds that one scan of `root` takes, and the files it finds.
+priv fn timed_scan(root: str, one_fs: bool, threads: u64) -> (f64, u64) needs { Sys, Handler, std.sys.Fs, std.tasks.Tasks } {
+    let m = Meter.new()
+    let r = scan(root, ScanOpts { one_fs, threads }, m)
+    (r.stats.seconds, r.stats.files)
+}
+
+/// A line about the benchmark, for people.
+priv fn note(json: bool, s: str) needs { std.sys.Stdio } { if !json { std.sys.Stdio.eprintln(s) } }
+
+/// Finds the thread count that scans `root` fastest on this machine and filesystem.
+priv fn bench(c: Ctx, root: str, one_fs: bool, json: bool, cores: u64) needs { Sys, Handler, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let place = tilde(c, root)
+    note(json, "benchmarking $place ($cores usable cores). Warming the cache first…")
+    let (warm, files) = timed_scan(root, one_fs, 16)
+    if warm < 2.0 { note(json, "  note: $place scans in ${fixed(warm, 1)}s, too fast to measure reliably. Pick a bigger folder (~ or /) for a trustworthy answer.") }
+    note(json, "  warm-up: $files files in ${fixed(warm, 1)}s\n\n  threads     time     files/s")
+    let results: Vec<Timing> = []
+    let best = 1e300
+    let worse: u64 = 0
+    let counts: [u64; 11] = [1, 2, 4, 6, 8, 12, 16, 24, 32, 48, 64]
+    for j in counts {
+        // best of two runs, so one noisy run doesn't decide it
+        let (first, _) = timed_scan(root, one_fs, j)
+        let (second, _) = timed_scan(root, one_fs, j)
+        let secs = std.num.max(std.num.min(first, second), 1e-9)
+        note(json, "  ${right("$j", 7)}  ${right(fixed(secs, 2), 6)}s  ${right(fixed(files.to_f64() / secs, 0), 10)}${if secs < best { "  ← fastest so far" } else { "" }}")
+        results.push(Timing { seconds: secs, threads: j })
+        // stop once more threads are clearly hurting
+        worse = if secs > best * 1.15 { worse + 1 } else { 0 }
+        best = std.num.min(best, secs)
+        if worse >= 2 { break }
+    }
+    // the smallest count within 5% of the fastest: same speed, less contention
+    let pick: u64 = 16
+    for r in results {
+        if r.seconds <= best * 1.05 {
+            pick = r.threads
+            break
+        }
+    }
+    if json { say("${std.json.encode(Timings { cores, files, recommended_threads: pick, results: move results, root: root.clone() })}\n") } else {
+        note(json, "\n  recommended: -j $pick  (the fewest threads within 5% of the fastest, ${fixed(best, 2)}s)\n  → export SLEUTH_THREADS=$pick   # makes it the default\n  Times are with a warm cache; a cold first scan is slower, but the best -j is usually the same.")
+    }
+}
+
+priv fn probe(wanted: bool, volume: Option<Volume>) -> Option<Gathered> needs { Sys, std.sys.Fs, std.sys.Process } {
+    if wanted && volume is .Some(v) { .Some(gather(v)) } else { .None }
+}
+
+priv fn store_report(wanted: bool, c: Ctx, me: str, threads: u64) -> Option<NixReport> needs { Sys, Handler, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    if wanted { analyze(c, me, threads) } else { .None }
+}
+
+/// Investigates; gives the exit code.
+priv fn investigate(a: Args, color: bool) -> u8 needs { Sys, Handler, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let machine = a.json || a.actions
+    let c = Ctx { home: find_home(), color, now: std.sys.Clock.wall().ns / 1_000_000_000 }
+    let given = a.path ?? (c.home ?? ".")
+    let st = std.sys.zero_stat()
+    let _ = Sys.why_stat(cstr(given), mut st) catch { std.os.Errno { code } => { return failed(machine, 2, given, os_error(code)) } }
+    let root = std.sys.Fs.resolve(given) catch { std.sys.IoError { .. } => { return failed(machine, 2, given, "couldn't resolve the path") } }
+    if !stat_is_dir(st) { return failed(machine, 2, root, "not a directory") }
+    // On modern macOS user data lives on the Data volume; "/" is the sealed system snapshot.
+    if root == "/" && is_dir(DATA_VOL) { root = DATA_VOL }
+
+    let cores = std.os.cpu_count()
+    if a.bench {
+        widen(72, cores)
+        bench(c, root, !a.cross_mounts, a.json, cores)
+        return 0
+    }
+    // macOS: getattrlistbulk on local APFS stops scaling around 4 threads, and more only add contention.
+    // Linux: the walk waits on I/O far more than CPU, so small machines and network/VM filesystems
+    // (NFS, virtiofs: every stat is a round trip) gain from many threads.
+    let usual = if is_mac() { std.num.min(cores, 4) } else { std.num.max(cores * 2, 16) }
+    let asked = a.threads ?? usual
+    let threads = if asked == 0 { cores } else { std.num.min(asked, 200) }
+    // Two walks, each with a watchdog, and what goes on beside them.
+    widen(threads * 2 + 8, cores)
+
+    let volume = volume_of(root)
+    let looks = !a.no_system
+    let meter = Meter.new()
+    let done = std.sync.WaitFlag.new()
+    let shows = !machine && std.sys.Stdio.is_tty(2)
+    let me = std.sys.Env.var("USER") ?? ""
+    let found: Option<ScanResult> = .None
+    let gathered: Option<Gathered> = .None
+    let nix: Option<NixReport> = .None
+    scope {
+        // The slow-ish probes go on while we walk.
+        let probes = fork { probe(looks, volume) }
+        let store = fork { store_report(looks && !a.no_nix, c, me, threads) }
+        let bar = fork { if shows { progress(meter, done) } }
+        found = .Some(scan(root, ScanOpts { one_fs: !a.cross_mounts, top: std.num.clamp(a.show.top, 50, 1_000_000), threads }, meter))
+        done.notify_all()
+        std.tasks.Task.join_ok(move bar)
+        nix = std.tasks.Task.join_ok(move store)
+        gathered = std.tasks.Task.join_ok(move probes)
+    }
+    std.sync.WaitFlag.close(move done)
+    let .Some(res) = move found else { return 1 }
+    let system: Option<SystemFacts> = .None
+    if move gathered is .Some(g) {
+        if g.scan_used is .Some(used) && volume is .Some(v) {
+            let known = Volume { used, ..v.clone() }
+            volume = .Some(move known)
+        }
+        system = .Some(g.facts.clone())
+    }
+    let b = build(c, move res, root, move volume, move system, move nix, a.show)
+
+    if a.script is .Some(path) { write_file(path, script(c, b)) catch { std.os.Errno { code } => { return failed(machine, 1, path, "could not write script: ${os_error(code)}") } } }
+    if a.actions {
+        let out = ""
+        for x in b.report.actions {
+            out.push(std.json.encode(x))
+            out.push("\n")
+        }
+        say(out)
+    } else if a.json { say("${std.json.encode_pretty(b.report)}\n") } else {
+        say(text(c, b.report))
+        if a.script is .Some(path) { say("\n  📝 wrote $path (every action commented out; nothing was deleted)\n") }
+    }
+    0
+}
+
+pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    std.sys.Process.ignore_sigpipe()
+    let plain = std.sys.Env.var("NO_COLOR").is_some()
+    let from_env = std.sys.Env.var("SLEUTH_THREADS")
+    let out = Ctx { home: .None, color: !plain && std.sys.Stdio.is_tty(1) }
+    let err = Ctx { home: .None, color: !plain && std.sys.Stdio.is_tty(2) }
+    match parse(err, std.os.args(), from_env) {
+        .Help { long } => say(help(out, long, from_env)),
+        .Version => say("sleuth $VERSION\n"),
+        .Wrong { text } => {
+            std.sys.Stdio.write_err_bytes(text) ?? ()
+            std.sys.Process.exit(2)
+        }
+        .Run { args } => {
+            let code: u8 = 0
+            provide { std.tasks.PoolTasks, Sys, Handler, std.os.Libc } { code = investigate(args, out.color && !args.no_color) }
+            if code != 0 { std.sys.Process.exit(code) }
+        }
+    }
+}
