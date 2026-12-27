@@ -1,24 +1,46 @@
 {
   "nodes": {
+    "blood-nix": {
+      "inputs": {
+        "nixpkgs": "nixpkgs"
+      },
+      "locked": {
+        "lastModified": 1798389621,
+        "narHash": "sha256-3e2dWUTA+xgXYg67EQLh94P6MsnLE6L3Fdw1kChn4E4=",
+        "owner": "steveyackey",
+        "repo": "blood-nix",
+        "rev": "b1f1df8dc4b5196f03b82e28ab79129ce370a530",
+        "type": "github"
+      },
+      "original": {
+        "owner": "steveyackey",
+        "repo": "blood-nix",
+        "type": "github"
+      }
+    },
     "nixpkgs": {
       "locked": {
-        "lastModified": 1795234589,
-        "narHash": "sha256-f/VVvxf5RsQgWVhUtefoca5ktVg0DA2bnkMOcmSnozo=",
+        "lastModified": 1795761588,
+        "narHash": "sha256-lyvlcjA/bJySrgwKiEoIYFNkDJM6aOck6/9gGRm9He4=",
         "owner": "NixOS",
         "repo": "nixpkgs",
-        "rev": "2786a2a72088ecf32aea5b3ec52099e6a7cff78f",
+        "rev": "78cc855faf4382e44b781c23bf9f456b924ef0e2",
         "type": "github"
       },
       "original": {
         "owner": "NixOS",
-        "ref": "nixos-unstable",
         "repo": "nixpkgs",
+        "rev": "78cc855faf4382e44b781c23bf9f456b924ef0e2",
         "type": "github"
       }
     },
     "root": {
       "inputs": {
-        "nixpkgs": "nixpkgs"
+        "blood-nix": "blood-nix",
+        "nixpkgs": [
+          "blood-nix",
+          "nixpkgs"
+        ]
       }
     }
   },

@@ -1,0 +1,36 @@
+namespace sleuth
+
+test "devices belong to their container and volume" {
+    assert container_of("/dev/disk3s5") == .Some("disk3")
+    assert container_of("/dev/mapper/x") == .None
+    assert same_dev("/dev/disk3s1s1", "disk3s1")
+    assert !same_dev("/dev/disk3s10", "disk3s1")
+}
+
+test "swap is read from what the system prints" {
+    assert swap_in("total = 2048.00M  used = 1024.00M  free = 1024.00M") == .Some(1_073_741_824)
+    assert swap_in("nothing") == .None
+    assert linux_swap("MemTotal: 1 kB\nSwapTotal:  2048 kB\nSwapFree:  1024 kB\n") == .Some(1_048_576)
+}
+
+test "mount points with odd names are unescaped" {
+    assert unescape("/mnt/a\\040b\\134") == "/mnt/a b\\"
+    assert unescape("/mnt/\\04") == "/mnt/\\04"
+}
+
+test "store paths and generations are recognised" {
+    assert store_name("/nix/store/abc-x/bin/y") == .Some("abc-x")
+    assert store_name("/nix/storefront/x") == .None
+    assert generation("/nix/var/nix/profiles/system-12-link") == .Some("/nix/var/nix/profiles/system")
+    assert generation("/home/u/result") == .None
+}
+
+test "bytes are given to who alone holds them" {
+    let sizes: Map<str, u64> = Map.new()
+    for (name, size) in [("a", 1u64), ("b", 10u64), ("c", 100u64), ("d", 1000u64)] { sizes.insert(name.clone(), size) }
+    // a: only the first; b: the first and second, both removable; c: the second and the one in use.
+    let s = share_out([["a", "b"], ["b", "c"], ["c", "d"]], [true, true, false], sizes)
+    assert s.unique == [1, 0, 1000]
+    assert s.closure == [11, 110, 1100]
+    assert s.shared_removable == 10
+}

@@ -1,0 +1,54 @@
+namespace sleuth
+
+const PLAIN: Ctx = Ctx { home: .None }
+
+test "a quoted path is one line that bash reads back unchanged" {
+    provide { std.sys.SystemProcess } {
+        for p in ["/srv/plain", "/srv/a b", "/srv/new\nline\r\t\u{1b}[31m0a", "/srv/$$HOME `id` \"q\" \\ 'x' !", "/srv/é…"] {
+            let quoted = shq(PLAIN, p)
+            for i in 0..quoted.len() { assert quoted.byte(i) >= 32 && quoted.byte(i) != 127 }
+            assert output_of("bash", ["-c", "printf %s $quoted"]) == .Some(p.clone())
+        }
+    }
+}
+
+test "the home folder is written as $$HOME and as ~" {
+    let c = Ctx { home: .Some("/Users/ada") }
+    assert shq(c, "/Users/ada") == "\"$$HOME\""
+    assert shq(c, "/System/Volumes/Data/Users/ada/a b") == "\"$$HOME/a b\""
+    assert shq(c, "/Users/adam/x") == "\"/Users/adam/x\""
+    assert tilde(c, "/Users/ada") == "~"
+    assert tilde(c, "/Users/ada/x") == "~/x"
+    assert tilde(c, "/Users/adam") == "/Users/adam"
+}
+
+test "sizes are decimal and rounded like du -H" {
+    assert human(0) == "0 B"
+    assert human(999) == "999 B"
+    assert human(1500) == "1.5 KB"
+    assert human(488_701_952) == "489 MB"
+    assert human(28_312_059_904) == "28.3 GB"
+    assert group(1_234_567) == "1,234,567"
+    assert group(100) == "100"
+}
+
+test "paths compare name by name" {
+    assert under("/a/b/c", "/a/b")
+    assert under("/a/b", "/a/b")
+    assert !under("/a/bc", "/a/b")
+    assert under("/a", "/")
+    assert below("/a/b/c", "/a") == .Some("b/c")
+    assert path_order("/a/b", "/a/b/c") == .Less
+    assert path_order("/a/b/c", "/a/b-c") == .Less
+    assert parent("/a") == "/"
+    assert leaf("/a/b") == "b"
+}
+
+test "a placeholder date is not an age" {
+    let c = Ctx { home: .None, now: 1_800_000_000 }
+    assert age(c, 1) == "?"
+    assert age(c, 315_532_800) == "?"
+    assert age(c, c.now - 5 * 86400) == "5d ago"
+    assert age(c, c.now - 730 * 86400) == "2.0y ago"
+    assert dated(c, "built", 0) == "built at an unknown time"
+}

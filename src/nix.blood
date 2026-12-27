@@ -1,0 +1,340 @@
+/// Nix store forensics: what keeps each store path alive, and what letting go would free.
+/// Uses only read-only nix queries (--print-roots, --print-dead, -qR).
+namespace sleuth
+
+/// Where Nix keeps every package. Its contents are read-only and only Nix may remove them.
+pub const STORE: str = "/nix/store"
+
+/// True for the store and anything in it: deleting there by hand breaks whatever uses it.
+pub fn in_store(p: str) -> bool { under(pretty(p), STORE) }
+
+@derive(Copy, Eq, std.Json)
+pub enum PinKind { OldGenerations, InUse, BuildResult, Direnv, Runtime, Other }
+
+pub fn PinKind.removable(k: PinKind) -> bool { !(k is .InUse | .Runtime) }
+
+@derive(std.Json)
+pub struct Pin {
+    pub kind: PinKind
+    pub label: str
+    pub links: Vec<str>
+    /// Freed if this pin alone is removed (then GC'd).
+    pub unique_bytes: u64 = 0
+    pub closure_bytes: u64 = 0
+    pub oldest: i64 = 0
+    pub newest: i64 = 0
+    pub command: str
+}
+
+@derive(std.Json)
+pub struct Tip {
+    pub id: str
+    pub problem: str
+    /// First entry is the command to run now; the rest make it permanent.
+    pub fix: Vec<str>
+}
+
+@derive(std.Json)
+pub struct NixReport {
+    pub store_bytes: u64 = 0
+    pub store_paths: u64 = 0
+    pub dead_bytes: u64 = 0
+    pub dead_paths: u64 = 0
+    pub pins: Vec<Pin> = []
+    /// Freed only if several removable pins all go (shared between them).
+    pub shared_removable_bytes: u64 = 0
+    pub auto_optimise: Option<bool> = .None
+    pub min_free: Option<u64> = .None
+    pub gc_job: Option<str> = .None
+    pub determinate: bool = false
+    /// Running NixOS: nix.conf is generated, so settings belong in configuration.nix.
+    pub nixos: bool = false
+    /// Configuration suggestions (auto-optimise, automatic GC).
+    pub tips: Vec<Tip> = []
+    pub seconds: f64 = 0.0
+    pub notes: Vec<str> = []
+}
+
+priv fn nix_program(name: str) -> str needs { Sys } {
+    for dir in ["/nix/var/nix/profiles/default/bin", "/run/current-system/sw/bin"] {
+        let p = join(dir, name)
+        if exists(p) { return p }
+    }
+    name.clone()
+}
+
+/// What a query prints, if it succeeds.
+priv fn ask(program: str, args: Vec<str>) -> Option<str> needs { Sys, std.sys.Process } {
+    let got = std.sys.Process.run_status(std.sys.Command { args: args.clone(), ..std.sys.command(nix_program(program)) }) catch { std.sys.IoError { .. } => { return .None } }
+    if got.status is .Code(0) { .Some(got.stdout) } else { .None }
+}
+
+/// "/nix/store/abc-x/bin/y" -> "abc-x"
+pub fn store_name(path: str) -> Option<str> {
+    let .Some(rest) = below(path, STORE) else { return .None }
+    let first = rest.split("/")[0].clone()
+    if first.is_empty() { .None } else { .Some(first) }
+}
+
+/// "/a/b/system-12-link" -> "/a/b/system"
+pub fn generation(link: str) -> Option<str> {
+    let stem = std.text.strip_suffix(leaf(link), "-link") catch { NotFound => { return .None } }
+    let at = std.text.rfind(stem, "-") catch { NotFound => { return .None } }
+    if number(stem[at + 1..]).is_none() { return .None }
+    .Some(join(parent(link), stem[..at].clone()))
+}
+
+pub fn make_tips(r: NixReport) -> Vec<Tip> {
+    let conf = if r.determinate { "/etc/nix/nix.custom.conf" } else { "/etc/nix/nix.conf" }
+    let tips: Vec<Tip> = []
+    if r.auto_optimise is .Some(false) {
+        tips.push(Tip {
+            id: "nix-auto-optimise",
+            problem: "auto-optimise-store is off. Identical files are stored once per path; optimise hard-links them (nothing is removed)",
+            fix: ["nix store optimise", if r.nixos { "then in configuration.nix: nix.settings.auto-optimise-store = true; (or nix.optimise.automatic = true;)" } else { "then add auto-optimise-store = true to $conf" }],
+        })
+    }
+    if r.gc_job.is_none() && (r.min_free ?? 0) == 0 {
+        tips.push(Tip {
+            id: "nix-auto-gc",
+            problem: "nothing collects garbage automatically (no GC job, min-free = 0)",
+            fix: if r.nixos {
+                [
+                    "sudo nix-collect-garbage --delete-older-than 30d",
+                    "then in configuration.nix: nix.gc = { automatic = true; dates = \"weekly\"; options = \"--delete-older-than 30d\"; };",
+                    "and: nix.settings = { min-free = 5000000000; max-free = 20000000000; };  # GC when space is low",
+                ]
+            } else {
+                [
+                    "nix-collect-garbage --delete-older-than 30d",
+                    "then add min-free = 5000000000 and max-free = 20000000000 to $conf (GC kicks in when space is low)",
+                    "home-manager users: nix.gc.automatic = true; sets up a user timer",
+                ]
+            },
+        })
+    }
+    tips
+}
+
+/// An automatic GC job installed on this machine.
+priv fn find_gc_job(home: str) -> Option<str> needs { std.sys.Fs } {
+    let dirs: Vec<str> = if is_mac() { ["/Library/LaunchDaemons", join(home, "Library/LaunchAgents")] } else {
+        ["/etc/systemd/system", "/etc/systemd/system/timers.target.wants", "/run/systemd/system", join(home, ".config/systemd/user"), join(home, ".config/systemd/user/timers.target.wants")]
+    }
+    for d in dirs {
+        let all = std.sys.Fs.list(d) ?? []
+        for e in all {
+            let l = std.text.lower(e.name)
+            if l.contains("nix") && (l.contains("-gc") || l.contains(".gc") || l.contains("garbage")) { return .Some(e.name.clone()) }
+        }
+    }
+    .None
+}
+
+/// Roots that go together.
+priv struct Group {
+    kind: PinKind
+    label: str
+    key: str
+    links: Vec<str>
+    roots: Vec<str>
+    command: str
+}
+
+priv fn put_root(mut groups: Vec<Group>, link: str, root: str, kind: PinKind, key: str, label: str, command: str) {
+    for i in 0..groups.len() {
+        if groups[i].key == key {
+            groups[i].links.push(link.clone())
+            groups[i].roots.push(root.clone())
+            return
+        }
+    }
+    groups.push(Group { kind, label: label.clone(), key: key.clone(), links: [link.clone()], roots: [root.clone()], command: command.clone() })
+}
+
+/// Sorts what `nix-store --gc --print-roots` says into groups.
+priv fn group_roots(c: Ctx, text: str, me: str, nixos: bool) -> Vec<Group> needs { std.sys.Fs } {
+    let groups: Vec<Group> = []
+    for line in text.lines() {
+        let at = line.find(" -> ") catch { NotFound => continue }
+        // newer nix quotes the root path: "/Users/me/proj/result" -> /nix/store/…
+        let link = line[..at].trim()
+        if link.len() >= 2 && link.starts_with("\"") && link.ends_with("\"") { link = link[1..link.len() - 1].clone() }
+        let target = std.text.trim_bytes(line[at + 4..].trim()) { b => b == '"' }
+        let .Some(root) = store_name(target) else { continue }
+        if link.starts_with("{") || link.starts_with("/proc") {
+            put_root(mut groups, link, root, .Runtime, "runtime", "Running processes", "# restart the programs or log out/in; they release these on exit")
+            continue
+        }
+        if generation(link) is .Some(profile) {
+            let current = std.sys.Fs.read_link(profile) ?? ""
+            let pname = leaf(profile)
+            if leaf(current) == leaf(link) {
+                put_root(mut groups, link, root, .InUse, "inuse", "Current generations (in use)", "")
+            } else {
+                let root_owned = under(profile, "/nix/var/nix/profiles") && !under(profile, "/nix/var/nix/profiles/per-user/$me")
+                let sudo = if root_owned { "sudo " } else { "" }
+                let cmd = "${sudo}nix-env --profile ${shq(c, profile)} --delete-generations old && ${sudo}nix-store --gc"
+                // NixOS keeps a boot menu entry per system generation; refresh it so /boot shrinks too.
+                if nixos && profile == "/nix/var/nix/profiles/system" { cmd.push(" && sudo /run/current-system/bin/switch-to-configuration boot") }
+                put_root(mut groups, link, root, .OldGenerations, "gens:$profile", "$pname: old generations", cmd)
+            }
+            continue
+        }
+        if link == "/run/current-system" || link == "/run/booted-system" || link.contains("/gcroots/current-home") || link.ends_with("/current-system") {
+            put_root(mut groups, link, root, .InUse, "inuse", "Current generations (in use)", "")
+            continue
+        }
+        if link.contains("/.direnv/") {
+            let proj = link.split("/.direnv/")[0].clone()
+            put_root(mut groups, link, root, .Direnv, "direnv:$proj", "direnv cache in ${tilde(c, proj)}", "rm -rf ${shq(c, join(proj, ".direnv"))} && nix-store --gc")
+            continue
+        }
+        if leaf(link).starts_with("result") {
+            put_root(mut groups, link, root, .BuildResult, "result:$link", "build result ${tilde(c, link)}", "rm ${shq(c, link)} && nix-store --gc")
+            continue
+        }
+        let mine = under(link, c.home ?? "")
+        put_root(mut groups, link, root, .Other, "other:$link", "GC root ${tilde(c, link)}", if mine { "rm ${shq(c, link)} && nix-store --gc" } else { "" })
+    }
+    groups
+}
+
+/// Which groups reach a path, a bit for each; groups beyond 127 share the last bit.
+@derive(Copy, Eq)
+priv struct Mask { lo: u64 = 0, hi: u64 = 0 }
+
+priv fn bit(i: u64) -> Mask {
+    let n = std.num.min(i, 127)
+    if n < 64 { Mask { lo: 1u64 << n } } else { Mask { hi: 1u64 << (n - 64) } }
+}
+
+priv fn Mask.meets(a: Mask, b: Mask) -> bool { (a.lo & b.lo) != 0 || (a.hi & b.hi) != 0 }
+priv fn Mask.within(a: Mask, b: Mask) -> bool { (a.lo & ~b.lo) == 0 && (a.hi & ~b.hi) == 0 }
+priv fn Mask.or(a: Mask, b: Mask) -> Mask { Mask { lo: a.lo | b.lo, hi: a.hi | b.hi } }
+
+/// What each group holds: alone, in all, and what only several removable ones share.
+pub struct Shares { pub unique: Vec<u64>, pub closure: Vec<u64>, pub shared_removable: u64 = 0 }
+
+/// `reach[i]` are the paths group `i` keeps alive.
+pub fn share_out(reach: Vec<Vec<str>>, removable: Vec<bool>, sizes: Map<str, u64>) -> Shares {
+    let n = reach.len()
+    let place: Map<str, u64> = Map.new()
+    let owners: Vec<Mask> = []
+    let bytes: Vec<u64> = []
+    for i in 0..n {
+        for p in reach[i] {
+            if place.lookup(p) is .Some(k) { owners[k] = owners[k].or(bit(i)) } else {
+                place.insert(p.clone(), owners.len())
+                owners.push(bit(i))
+                bytes.push(sizes.lookup(p) ?? 0)
+            }
+        }
+    }
+    let may_go = Mask {}
+    for i in 0..n { if removable[i] { may_go = may_go.or(bit(i)) } }
+    let s = Shares { unique: Vec.filled(n, 0u64), closure: Vec.filled(n, 0u64) }
+    for k in 0..owners.len() {
+        let (count, last): (u64, u64) = (0, 0)
+        for i in 0..n {
+            if !owners[k].meets(bit(i)) { continue }
+            s.closure[i] += bytes[k]
+            count += 1
+            last = i
+        }
+        if count == 1 { s.unique[last] += bytes[k] } else if owners[k].within(may_go) { s.shared_removable += bytes[k] }
+    }
+    s
+}
+
+/// What the store holds; nothing without Nix.
+pub fn analyze(c: Ctx, me: str, threads: u64) -> Option<NixReport> needs { Sys, Handler, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    if !is_dir(STORE) { return .None }
+    let start = std.perf.now_ns()
+    let r = NixReport {}
+    let sizes: Map<str, u64> = Map.new()
+    let (roots, dead, config, version): (Option<str>, Option<str>, str, str) = (.None, .None, "", "")
+    scope {
+        // 1. on-disk size of every store path (our own fast walker; /nix is its own volume)
+        let walk = fork {
+            let m = Meter.new()
+            scan(STORE, ScanOpts { prune_min: 0, threads }, m).root
+        }
+        // 2. roots and garbage, straight from nix
+        roots = ask("nix-store", ["--gc", "--print-roots"])
+        dead = ask("nix-store", ["--gc", "--print-dead"])
+        config = ask("nix", ["config", "show"]) ?? ""
+        version = ask("nix", ["--version"]) ?? ""
+        let store = std.tasks.Task.join_ok(move walk)
+        r.store_bytes = store.size
+        for n in store.children { sizes.insert(n.name.clone(), n.size) }
+    }
+    r.store_paths = (std.sys.Fs.list(STORE) ?? []).len()
+    for l in config.lines() {
+        if below_text(l, "auto-optimise-store = ") is .Some(v) { r.auto_optimise = .Some(v.trim() == "true") }
+        if below_text(l, "min-free = ") is .Some(v) { r.min_free = number(v.trim()) }
+    }
+    r.nixos = exists("/etc/NIXOS")
+    r.determinate = version.contains("Determinate")
+    r.gc_job = find_gc_job(c.home ?? "")
+    r.tips = make_tips(r)
+    let .Some(listed) = roots else {
+        r.notes.push("couldn't run nix-store --gc --print-roots; showing sizes only")
+        r.seconds = (std.perf.now_ns() - start).to_f64() / 1e9
+        return .Some(r)
+    }
+
+    // 3. group roots
+    let groups = group_roots(c, listed, me, r.nixos)
+
+    // 4. closures (one nix-store -qR per distinct root; several at once)
+    let distinct: Vec<str> = []
+    for g in groups { for root in g.roots { distinct.push(root.clone()) } }
+    distinct.sort()
+    distinct.dedup()
+    let program = nix_program("nix-store")
+    let cmds = [std.sys.Command { args: ["-qR", join(STORE, d)], ..std.sys.command(program) } for d in distinct]
+    let answers = std.sys.run_batch(cmds, 9) ?? []
+    let closures: Map<str, Vec<str>> = Map.new()
+    for i in 0..answers.len() {
+        let paths: Vec<str> = []
+        if answers[i].status is .Code(0) { for l in answers[i].stdout.lines() { if store_name(l) is .Some(n) { paths.push(n) } } }
+        closures.insert(distinct[i].clone(), move paths)
+    }
+
+    // 5. who owns what
+    let reach: Vec<Vec<str>> = []
+    for g in groups {
+        let all: Vec<str> = []
+        for root in g.roots { if closures.get_view(root) is .Some(paths) { all.append_cloned(paths) } }
+        reach.push(move all)
+    }
+    let shares = share_out(reach, [g.kind.removable() for g in groups], sizes)
+    r.shared_removable_bytes = shares.shared_removable
+
+    if dead is .Some(text) {
+        for l in text.lines() {
+            if store_name(l) is .Some(n) {
+                r.dead_paths += 1
+                r.dead_bytes += sizes.lookup(n) ?? 0
+            }
+        }
+    } else { r.notes.push("couldn't run nix-store --gc --print-dead") }
+
+    for i in 0..groups.len() {
+        let g: view Group = groups[i]
+        let pin = Pin { kind: g.kind, label: if g.kind is .OldGenerations { "${g.label} (${g.links.len()})" } else { g.label.clone() }, links: g.links.clone(), unique_bytes: shares.unique[i], closure_bytes: shares.closure[i], command: g.command.clone() }
+        for l in g.links {
+            let t: i64 = if lstat_path(l) is .Some(st) { std.sys.stat_mtime(st).sec } else { 0 }
+            if !known_mtime(t) { continue }
+            if pin.oldest == 0 || t < pin.oldest { pin.oldest = t }
+            if t > pin.newest { pin.newest = t }
+        }
+        r.pins.push(move pin)
+    }
+    r.pins.sort_by { a, b => b.unique_bytes.cmp(a.unique_bytes) }
+    r.seconds = (std.perf.now_ns() - start).to_f64() / 1e9
+    .Some(r)
+}
+
+priv fn below_text(s: str, prefix: str) -> Option<str> { if s.starts_with(prefix) { .Some(s[prefix.len()..].clone()) } else { .None } }

@@ -1,3 +1,8 @@
 /target
+/sleuth
 /result
 /result-*
+/.direnv/
+/.claude/skills/blood
+/.agents/skills/blood
+/.blood-nix-version

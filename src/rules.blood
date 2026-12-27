@@ -1,0 +1,359 @@
+/// The detective's casebook: known space hogs on macOS and Linux and how to deal with them.
+/// Nothing here deletes anything: commands are suggestions for the human.
+namespace sleuth
+
+/// Ordered from what is safest to reclaim.
+@derive(Copy, Eq, Ord, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Safety {
+    /// Regenerates automatically / re-downloads on demand.
+    Safe
+    /// Probably reclaimable, but look first.
+    Review
+    /// Your own data. Shown so you know where the space is.
+    Personal
+}
+
+pub fn Safety.label(s: Safety) -> str { match s { .Safe => "SAFE", .Review => "REVIEW", .Personal => "YOURS" } }
+
+pub struct Rule {
+    /// Relative to the home folder, or absolute for the system's.
+    pub rel: str
+    pub label: str
+    pub safety: Safety
+    /// Suggested command; {p} becomes the quoted path.
+    pub cmd: str
+    pub note: str
+}
+
+priv fn rule(rel: str, label: str, safety: Safety, cmd: str, note: str) -> Rule {
+    Rule { rel: rel.clone(), label: label.clone(), safety, cmd: cmd.clone(), note: note.clone() }
+}
+
+/// Rules for paths relative to $$HOME on this platform.
+pub fn home_rules() -> Vec<Rule> {
+    let all = common()
+    all.append_move(if is_mac() { mac_home() } else { linux_home() })
+    all
+}
+
+/// Absolute, outside-home locations (seen when scanning / or a system folder).
+pub fn system_rules() -> Vec<Rule> { if is_mac() { mac_system() } else { linux_system() } }
+
+/// Cross-platform toolchains and caches, relative to $$HOME.
+priv fn common() -> Vec<Rule> { [
+    rule(".colima", "Colima VMs", .Review, "colima list && colima delete <profile>", ""),
+    rule(".local/share/containers", "Podman storage", .Review, "podman system prune -a", ""),
+    rule(".vagrant.d/boxes", "Vagrant boxes", .Review, "vagrant box prune", ""),
+    rule(".minikube", "minikube", .Review, "minikube delete --all", ""),
+    rule(".android/avd", "Android emulators", .Review, "emulator -list-avds", "Delete from Android Studio › Device Manager"),
+    rule(".npm/_cacache", "npm cache", .Safe, "npm cache clean --force", ""),
+    rule(".yarn/berry/cache", "Yarn Berry cache", .Safe, "yarn cache clean --all", ""),
+    rule(".bun/install/cache", "Bun cache", .Safe, "bun pm cache rm", ""),
+    rule(".cache/puppeteer", "Puppeteer browsers", .Safe, "rm -rf {p}", ""),
+    rule(".nvm/versions/node", "nvm Node versions", .Review, "nvm ls  # then: nvm uninstall <version>", ""),
+    rule(".volta/tools/image", "Volta toolchains", .Review, "volta list all", ""),
+    rule(".cargo/registry", "Cargo registry", .Safe, "cargo install cargo-cache && cargo cache --autoclean", "Crates re-download on demand"),
+    rule(".rustup/toolchains", "Rust toolchains", .Review, "rustup toolchain list  # then: rustup toolchain uninstall <name>", ""),
+    rule("go/pkg/mod", "Go module cache", .Safe, "go clean -modcache", ""),
+    rule(".gradle/caches", "Gradle caches", .Safe, "rm -rf {p}", ""),
+    rule(".gradle/wrapper/dists", "Gradle distributions", .Safe, "rm -rf {p}", ""),
+    rule(".m2/repository", "Maven repository", .Safe, "rm -rf {p}", "Re-downloads on next build"),
+    rule(".nuget/packages", "NuGet packages", .Safe, "dotnet nuget locals all --clear", ""),
+    rule(".cache/pip", "pip cache", .Safe, "pip cache purge", ""),
+    rule(".cache/uv", "uv cache", .Safe, "uv cache clean", ""),
+    rule(".pyenv/versions", "pyenv Pythons", .Review, "pyenv versions  # then: pyenv uninstall <version>", ""),
+    rule("miniconda3/pkgs", "Conda package cache", .Safe, "conda clean --all", ""),
+    rule("anaconda3/pkgs", "Conda package cache", .Safe, "conda clean --all", ""),
+    rule(".conda/pkgs", "Conda package cache", .Safe, "conda clean --all", ""),
+    rule(".terraform.d/plugin-cache", "Terraform plugin cache", .Safe, "rm -rf {p}/*", ""),
+    rule(".cache/pre-commit", "pre-commit envs", .Safe, "pre-commit clean", ""),
+    rule(".cache/huggingface", "Hugging Face models", .Review, "hf cache scan  # then: hf cache delete", ""),
+    rule(".ollama/models", "Ollama models", .Review, "ollama list  # then: ollama rm <model>", ""),
+    rule(".lmstudio/models", "LM Studio models", .Review, "", "Delete models in LM Studio › My Models"),
+    rule(".cache/lm-studio", "LM Studio models", .Review, "", "Delete models in LM Studio › My Models"),
+    rule(".cache/torch", "PyTorch hub cache", .Safe, "rm -rf {p}", ""),
+    rule(".cache/nix", "Nix fetcher & eval cache", .Safe, "rm -rf {p}", "Tarballs and flake inputs; re-fetched on demand")
+] }
+
+/// macOS, relative to $$HOME.
+priv fn mac_home() -> Vec<Rule> { [
+    rule(".Trash", "Trash", .Safe, "osascript -e 'tell app \"Finder\" to empty trash'", "Already thrown away, just not emptied"),
+    rule("Library/Caches", "App caches", .Safe, "rm -rf {p}/*", "Apps rebuild these. Quit big apps first; the largest are listed below"),
+    rule("Library/Logs", "Logs", .Safe, "rm -rf {p}/*", "Diagnostic logs"),
+    rule("Library/Containers/com.apple.mail/Data/Library/Mail Downloads", "Mail attachment copies", .Safe, "rm -rf {p}/*", "Copies of attachments you opened"),
+    rule("Library/Application Support/Code/Cache", "VS Code cache", .Safe, "rm -rf {p}", ""),
+    rule("Library/Application Support/Code/CachedData", "VS Code cached data", .Safe, "rm -rf {p}", ""),
+    rule("Library/Application Support/Code/CachedExtensionVSIXs", "VS Code extension installers", .Safe, "rm -rf {p}", ""),
+    rule("Library/Application Support/Code/User/workspaceStorage", "VS Code workspace storage", .Review, "rm -rf {p}/*", "Per-workspace state, including old projects"),
+    rule("Library/Application Support/Slack/Service Worker/CacheStorage", "Slack cache", .Safe, "rm -rf {p}", "Quit Slack first"),
+    rule("Library/Application Support/MobileSync/Backup", "iPhone/iPad backups", .Review, "open 'x-apple.systempreferences:com.apple.settings.Storage'", "Old device backups. Manage them in Finder or Storage settings"),
+    rule("Library/Messages/Attachments", "Messages attachments", .Personal, "open 'x-apple.systempreferences:com.apple.settings.Storage'", "System Settings › General › Storage › Messages"),
+    rule("Library/Mail", "Mail database", .Personal, "", "Mail › Settings › Accounts. Consider not downloading all attachments"),
+    rule("Downloads", "Downloads", .Review, "open {p}", "Installers and one-offs pile up here (see largest files)"),
+    rule("Movies", "Movies", .Personal, "", ""),
+    rule("Pictures/Photos Library.photoslibrary", "Photos library", .Personal, "", "Photos › Settings › iCloud › Optimize Mac Storage"),
+    rule("Music", "Music", .Personal, "", ""),
+    rule("Library/Containers/com.apple.Safari/Data/Library/Caches", "Safari cache", .Safe, "rm -rf {p}/*", ""),
+    rule("Library/Developer/Xcode/DerivedData", "Xcode DerivedData", .Safe, "rm -rf {p}/*", "Build intermediates; Xcode regenerates"),
+    rule("Library/Developer/Xcode/iOS DeviceSupport", "Xcode iOS DeviceSupport", .Safe, "rm -rf {p}/*", "Debug symbols, re-copied when a device connects"),
+    rule("Library/Developer/Xcode/watchOS DeviceSupport", "Xcode watchOS DeviceSupport", .Safe, "rm -rf {p}/*", ""),
+    rule("Library/Developer/Xcode/Archives", "Xcode Archives", .Review, "open {p}", "Holds dSYMs for shipped builds. Keep the ones you might need to symbolicate"),
+    rule("Library/Developer/CoreSimulator/Devices", "iOS Simulator devices", .Review, "xcrun simctl delete unavailable", "Removes sims for runtimes you no longer have"),
+    rule("Library/Developer/CoreSimulator/Caches", "iOS Simulator caches", .Safe, "rm -rf {p}/*", ""),
+    rule("Library/Containers/com.docker.docker", "Docker Desktop disk", .Review, "docker system df && docker system prune -a --volumes", "The VM disk file only shrinks after pruning (and sometimes needs Docker › Settings › Resources to reclaim)"),
+    rule(".orbstack", "OrbStack data", .Review, "orb prune  # or: docker system prune -a", ""),
+    rule("Library/Containers/com.utmapp.UTM", "UTM virtual machines", .Review, "", "Delete VMs you don't use from UTM"),
+    rule("Parallels", "Parallels VMs", .Review, "", "Delete or compact VMs from Parallels Control Center"),
+    rule("Library/Android/sdk", "Android SDK", .Review, "", "Uninstall old platforms and system images in SDK Manager"),
+    rule("Library/Caches/Homebrew", "Homebrew downloads", .Safe, "brew cleanup --prune=all", ""),
+    rule("Library/Caches/Yarn", "Yarn cache", .Safe, "yarn cache clean", ""),
+    rule("Library/pnpm/store", "pnpm store", .Safe, "pnpm store prune", ""),
+    rule("Library/Caches/ms-playwright", "Playwright browsers", .Safe, "npx playwright uninstall --all", "Re-installed by npx playwright install"),
+    rule("Library/Caches/Cypress", "Cypress binaries", .Safe, "npx cypress cache prune", ""),
+    rule("Library/Application Support/fnm/node-versions", "fnm Node versions", .Review, "fnm list  # then: fnm uninstall <version>", ""),
+    rule("Library/Caches/go-build", "Go build cache", .Safe, "go clean -cache", ""),
+    rule("Library/Caches/pip", "pip cache", .Safe, "pip cache purge", ""),
+    rule("Library/Caches/pypoetry", "Poetry cache", .Safe, "poetry cache clear --all .", ""),
+    rule(".cocoapods/repos", "CocoaPods specs", .Safe, "pod repo remove trunk", ""),
+    rule("Library/Caches/CocoaPods", "CocoaPods cache", .Safe, "pod cache clean --all", ""),
+    rule("Library/Caches/JetBrains", "JetBrains caches", .Safe, "rm -rf {p}/*", "Old IDE version caches pile up"),
+    rule("Library/Application Support/JetBrains", "JetBrains IDE data", .Review, "open {p}", "Folders for old IDE versions are safe to remove"),
+    rule("Library/Application Support/Steam/steamapps", "Steam games", .Personal, "", "Uninstall games from Steam")
+] }
+
+/// Linux, relative to $$HOME.
+priv fn linux_home() -> Vec<Rule> { [
+    // --- desktop / apps
+    rule(".local/share/Trash", "Trash", .Safe, "gio trash --empty", "Already thrown away, just not emptied"),
+    rule(".cache", "App caches (~/.cache)", .Safe, "rm -rf {p}/*", "Apps rebuild these. Quit big apps first; the largest are listed below (some, like models, are slow to re-download)"),
+    rule(".cache/thumbnails", "Thumbnail cache", .Safe, "rm -rf {p}/*", ""),
+    rule(".config/Code/Cache", "VS Code cache", .Safe, "rm -rf {p}", ""),
+    rule(".config/Code/CachedData", "VS Code cached data", .Safe, "rm -rf {p}", ""),
+    rule(".config/Code/CachedExtensionVSIXs", "VS Code extension installers", .Safe, "rm -rf {p}", ""),
+    rule(".config/Code/User/workspaceStorage", "VS Code workspace storage", .Review, "rm -rf {p}/*", "Per-workspace state, including old projects"),
+    rule(".config/Slack/Service Worker/CacheStorage", "Slack cache", .Safe, "rm -rf {p}", "Quit Slack first"),
+    rule("Downloads", "Downloads", .Review, "xdg-open {p}", "Installers and one-offs pile up here (see largest files)"),
+    rule("Videos", "Videos", .Personal, "", ""),
+    rule("Pictures", "Pictures", .Personal, "", ""),
+    rule("Music", "Music", .Personal, "", ""),
+    rule(".local/share/flatpak", "Flatpak apps (user)", .Review, "flatpak uninstall --user --unused", "Also removes runtimes nothing uses any more"),
+    rule("snap", "Snap app data", .Review, "", "Per-snap user data, kept for each revision"),
+    rule(".local/share/Steam/steamapps", "Steam games", .Personal, "", "Uninstall games from Steam"),
+    // --- containers / VMs
+    rule(".local/share/docker", "Docker (rootless) data", .Review, "docker system df && docker system prune -a", ""),
+    rule(".local/share/gnome-boxes/images", "GNOME Boxes VMs", .Review, "", "Delete VMs you don't use from Boxes"),
+    rule(".local/share/libvirt/images", "libvirt VM disks (user)", .Review, "virsh -c qemu:///session vol-list default", ""),
+    rule("Android/Sdk", "Android SDK", .Review, "", "Uninstall old platforms and system images in SDK Manager"),
+    // --- package managers & toolchains
+    rule(".cache/yarn", "Yarn cache", .Safe, "yarn cache clean", ""),
+    rule(".local/share/pnpm/store", "pnpm store", .Safe, "pnpm store prune", ""),
+    rule(".cache/ms-playwright", "Playwright browsers", .Safe, "npx playwright uninstall --all", "Re-installed by npx playwright install"),
+    rule(".cache/Cypress", "Cypress binaries", .Safe, "npx cypress cache prune", ""),
+    rule(".local/share/fnm/node-versions", "fnm Node versions", .Review, "fnm list  # then: fnm uninstall <version>", ""),
+    rule(".cache/go-build", "Go build cache", .Safe, "go clean -cache", ""),
+    rule(".cache/pypoetry", "Poetry cache", .Safe, "poetry cache clear --all .", ""),
+    rule(".cache/JetBrains", "JetBrains caches", .Safe, "rm -rf {p}/*", "Old IDE version caches pile up"),
+    rule(".local/share/JetBrains", "JetBrains IDE data", .Review, "xdg-open {p}", "Folders for old IDE versions are safe to remove"),
+    rule(".cache/bazel", "Bazel cache", .Safe, "bazel clean --expunge  # per workspace; or remove this folder", "")
+] }
+
+/// macOS, absolute.
+priv fn mac_system() -> Vec<Rule> { [
+    rule("/Applications", "Applications", .Personal, "open /Applications", "Uninstall apps you no longer use (check for Xcode betas, old Office/Adobe)"),
+    rule("/Applications/Xcode.app", "Xcode", .Review, "", "Needed for iOS/macOS development; xcode-select --install gets just the CLI tools"),
+    rule("/Library/Caches", "System-wide caches", .Review, "sudo rm -rf /Library/Caches/*", ""),
+    rule("/Library/Logs", "System-wide logs", .Review, "sudo rm -rf /Library/Logs/DiagnosticReports/*", ""),
+    rule("/Library/Developer/CoreSimulator", "iOS Simulator runtimes", .Review, "xcrun simctl runtime list  # then: xcrun simctl runtime delete <id>", "Old iOS runtimes are several GB each"),
+    rule("/Library/Application Support/com.apple.idleassetsd", "Aerial screensaver videos", .Safe, "", "System Settings › Wallpaper: switch off the downloaded aerials"),
+    rule("/Library/Updates", "Downloaded macOS updates", .Review, "softwareupdate --list", ""),
+    rule("/opt/homebrew", "Homebrew (Apple silicon)", .Review, "brew autoremove && brew cleanup --prune=all", "Also: brew leaves  # to spot formulae you never use"),
+    rule("/usr/local", "Homebrew (Intel) / /usr/local", .Review, "brew autoremove && brew cleanup --prune=all", ""),
+    rule("/private/var/folders", "Per-user temp & caches", .Review, "", "Owned by macOS; most of it is cleared by a reboot"),
+    rule("/private/var/log", "System logs", .Review, "sudo log erase --all  # unified logs; or look in /private/var/log", ""),
+    rule("/private/var/db/diagnostics", "Unified log store", .Review, "sudo log erase --all", "macOS caps and rotates this itself"),
+    rule("/private/var/vm", "Swap & sleep image", .Review, "", "Shrinks after a reboot"),
+    rule("/Users/Shared", "Shared user folder", .Personal, "open /Users/Shared", "Some installers leave large content here")
+] }
+
+/// Linux, absolute.
+priv fn linux_system() -> Vec<Rule> { [
+    // --- containers / VMs
+    rule("/var/lib/docker", "Docker data", .Review, "docker system df && docker system prune -a --volumes", "Images, containers, volumes and build cache"),
+    rule("/var/lib/containers", "Podman storage (root)", .Review, "sudo podman system prune -a", ""),
+    rule("/var/lib/containerd", "containerd images", .Review, "sudo crictl rmi --prune", ""),
+    rule("/var/lib/libvirt/images", "libvirt VM disks", .Review, "sudo virsh vol-list default", "Delete VMs you don't use (virt-manager), or shrink with virt-sparsify"),
+    rule("/var/lib/machines", "systemd-nspawn machines", .Review, "machinectl list-images", ""),
+    // --- package managers
+    rule("/var/cache/dnf", "dnf package cache", .Safe, "sudo dnf clean all", ""),
+    rule("/var/cache/libdnf5", "dnf5 package cache", .Safe, "sudo dnf clean all", ""),
+    rule("/var/cache/PackageKit", "PackageKit cache (GNOME Software)", .Safe, "sudo pkcon refresh force -c -1  # or: sudo rm -rf /var/cache/PackageKit/*", "Downloaded offline updates"),
+    rule("/var/cache/apt", "apt package cache", .Safe, "sudo apt-get clean", ""),
+    rule("/var/cache/pacman/pkg", "pacman package cache", .Safe, "sudo paccache -rk1  # keeps the newest of each", ""),
+    rule("/var/cache/zypp", "zypper cache", .Safe, "sudo zypper clean -a", ""),
+    rule("/var/lib/flatpak", "Flatpak apps (system)", .Review, "flatpak uninstall --unused", "Also removes runtimes nothing uses any more"),
+    rule("/var/lib/snapd", "Snap packages", .Review, "snap list --all  # disabled revisions: sudo snap remove <name> --revision=<rev>", "Also: sudo snap set system refresh.retain=2"),
+    rule("/sysroot/ostree", "rpm-ostree deployments", .Review, "rpm-ostree status  # then: sudo rpm-ostree cleanup -p -r -m", "Fedora Atomic (Silverblue, Kinoite…): pending/rollback deployments and cached metadata"),
+    rule("/usr", "Installed packages (/usr)", .Review, "", "Remove packages you don't use: sudo dnf autoremove / sudo apt autoremove / pacman -Qdtq"),
+    rule("/usr/lib/modules", "Kernel modules", .Review, "", "One folder per installed kernel. Fedora keeps installonly_limit (3) in /etc/dnf/dnf.conf"),
+    rule("/opt", "Third-party software (/opt)", .Review, "", ""),
+    rule("/home/linuxbrew/.linuxbrew", "Homebrew (Linux)", .Review, "brew autoremove && brew cleanup --prune=all", ""),
+    rule("/usr/share/ollama/.ollama/models", "Ollama models (system service)", .Review, "ollama list  # then: ollama rm <model>", ""),
+    rule("/var/lib/ollama", "Ollama models (system service)", .Review, "ollama list  # then: ollama rm <model>", ""),
+    // --- logs / crashes / temp
+    rule("/var/log/journal", "systemd journal", .Review, "journalctl --disk-usage && sudo journalctl --vacuum-size=500M", "Cap it with SystemMaxUse= in journald.conf (NixOS: services.journald.extraConfig)"),
+    rule("/var/log", "System logs", .Review, "", "Look for huge or rotated logs (*.gz, *.1, *-YYYYMMDD)"),
+    rule("/var/lib/systemd/coredump", "Core dumps", .Safe, "coredumpctl list  # then: sudo rm /var/lib/systemd/coredump/*", ""),
+    rule("/var/crash", "Crash reports", .Safe, "sudo rm -rf /var/crash/*", ""),
+    rule("/var/spool/abrt", "ABRT crash reports", .Safe, "sudo abrt-cli rm /var/spool/abrt/*  # or: sudo rm -rf /var/spool/abrt/*", ""),
+    rule("/var/tmp", "Persistent temp files", .Review, "", "Survives reboots; check for old leftovers"),
+    rule("/tmp", "Temp files", .Review, "", "Usually cleared at boot"),
+    // --- databases (data, shown so you know)
+    rule("/var/lib/postgresql", "PostgreSQL data", .Personal, "", ""),
+    rule("/var/lib/pgsql", "PostgreSQL data", .Personal, "", ""),
+    rule("/var/lib/mysql", "MySQL/MariaDB data", .Personal, "", "")
+] }
+
+/// Big per-app data folders (relative to $$HOME) get flagged even without a specific rule.
+pub fn app_data_dirs() -> Vec<(str, str)> {
+    if is_mac() {
+        [("Library/Application Support", "App data"), ("Library/Containers", "Sandboxed app data"), ("Library/Group Containers", "Shared app data")]
+    } else { [(".local/share", "App data"), (".config", "App config/data"), (".var/app", "Flatpak app data")] }
+}
+
+/// Opens a folder in the desktop's file manager.
+pub fn opener() -> str { if is_mac() { "open" } else { "xdg-open" } }
+
+/// Where other people's home folders live.
+pub fn users_dir() -> str { if is_mac() { "/Users" } else { "/home" } }
+
+/// What to do about unreadable folders.
+pub fn unreadable_hint() -> str {
+    if is_mac() { "Give your terminal Full Disk Access: System Settings › Privacy & Security › Full Disk Access" } else { "Run with sudo to include them (~ still means your home)" }
+}
+
+/// What to do about folders whose open never returned.
+pub fn blocked_hint() -> str {
+    if is_mac() {
+        "macOS gates those app containers behind consent, so opening them waits for a prompt nothing can answer; Full Disk Access unlocks them: System Settings › Privacy & Security › Full Disk Access"
+    } else { "the mount stopped responding; check it (a stale network mount?) and run again" }
+}
+
+@derive(Copy, Eq, Ord, std.Json)
+pub enum ArtifactKind {
+    NodeModules
+    RustTarget
+    PythonVenv
+    GradleBuild
+    DotnetBuild
+    CocoaPods
+    JsBuildCache
+    Terraform
+    GitRepo
+}
+
+pub fn artifact_kinds() -> Vec<ArtifactKind> { [.NodeModules, .RustTarget, .PythonVenv, .GradleBuild, .DotnetBuild, .CocoaPods, .JsBuildCache, .Terraform, .GitRepo] }
+
+pub fn ArtifactKind.label(k: ArtifactKind) -> str {
+    match k {
+        .NodeModules => "node_modules",
+        .RustTarget => "Rust target/ dirs",
+        .PythonVenv => "Python virtualenvs",
+        .GradleBuild => "Gradle build output",
+        .DotnetBuild => ".NET bin/obj",
+        .CocoaPods => "CocoaPods Pods/",
+        .JsBuildCache => "JS framework caches (.next, .turbo…)",
+        .Terraform => ".terraform provider dirs",
+        .GitRepo => "Large .git histories",
+    }
+}
+
+pub fn ArtifactKind.safety(k: ArtifactKind) -> Safety { if k is .PythonVenv | .GitRepo { .Review } else { .Safe } }
+
+pub fn ArtifactKind.hint(k: ArtifactKind) -> str {
+    match k {
+        .NodeModules => "reinstall with npm/pnpm/yarn install. Tip: npx npkill to pick interactively",
+        .RustTarget => "cargo clean, or cargo install cargo-sweep && cargo sweep -r -t 30 ~",
+        .PythonVenv => "recreate from requirements/pyproject when you need it again",
+        .GradleBuild => "./gradlew clean",
+        .DotnetBuild => "dotnet clean, or remove bin/ and obj/",
+        .CocoaPods => "pod install restores it",
+        .JsBuildCache => "rebuilt on the next dev/build run",
+        .Terraform => "terraform init restores it",
+        .GitRepo => "git gc, or look for large files/LFS objects in history",
+    }
+}
+
+/// Command for one specific artifact path (already quoted).
+pub fn ArtifactKind.command(k: ArtifactKind, quoted: str, parent_quoted: str) -> str {
+    match k {
+        .RustTarget => "cargo clean --manifest-path $parent_quoted/Cargo.toml",
+        .GitRepo => "git -C $parent_quoted gc --prune=now",
+        _ => "rm -rf $quoted",
+    }
+}
+
+/// Only report a GitRepo when it is genuinely large.
+pub fn ArtifactKind.min_size(k: ArtifactKind) -> u64 { if k is .GitRepo { 1_000_000_000 } else { 0 } }
+
+/// True for data that belongs to a Git repository, where deleting one file can corrupt the lot.
+///
+/// Covers anything under a `.git` (submodules and linked worktrees live there too), and bare
+/// repositories, which have no `.git` in their path (`~/.cargo/git/db/*`, `site.git`).
+pub fn is_git_data(p: str) -> bool needs { Sys } {
+    let all = names(p)
+    if all.contains(".git") || is_git_object(all) { return true }
+    // Look for a repository above it, but not every file below one is Git's: worktrees are
+    // often checked out inside a bare clone.
+    let dir = parent(p)
+    for up in 1..all.len() + 1 {
+        if up > 1 {
+            let above = parent(dir)
+            dir = move above
+        }
+        let first: view str = all[all.len() - up]
+        let gits = up == 1 || first == "objects" || first == "lfs" || first == "annex" || first == "modules"
+        if gits && is_file(join(dir, "HEAD")) && is_dir(join(dir, "objects")) && is_dir(join(dir, "refs")) { return true }
+    }
+    false
+}
+
+priv fn is_hex(s: str) -> bool {
+    for i in 0..s.len() { if !std.text.is_ascii_hexdigit(s.byte(i)) { return false } }
+    true
+}
+
+/// True for a pack or loose object by its place in an object store, whether or not the
+/// repository around it is readable: `objects/pack/pack-….pack`, `objects/be/42b1…`.
+priv fn is_git_object(all: Vec<str>) -> bool {
+    let n = all.len()
+    if n < 3 || all[n - 3] != "objects" { return false }
+    let dir: view str = all[n - 2]
+    let name: view str = all[n - 1]
+    if dir == "pack" { return name.starts_with("pack-") || name.starts_with("tmp_") || name.starts_with(".tmp-") || name.starts_with("multi-pack-index") }
+    // SHA-1 and SHA-256 names, less the two digits that name the folder
+    dir.len() == 2 && is_hex(dir) && (((name.len() == 38 || name.len() == 62) && is_hex(name)) || name.starts_with("tmp_obj_"))
+}
+
+/// Hints for individual large files by extension.
+pub fn file_hint(name: str) -> Option<str> {
+    let lower = std.text.ascii_lower_str(name)
+    if lower == "swapfile" || lower == "swap.img" || lower == "swap" { return .Some("swap file; resize with care, not delete while in use") }
+    let parts = lower.split(".")
+    let ext: view str = parts[parts.len() - 1]
+    let hint = match ext {
+        "dmg" | "pkg" | "mpkg" | "xip" | "deb" | "rpm" | "appimage" | "flatpak" => "installer, usually not needed once installed",
+        "ipsw" => "iOS/macOS firmware image",
+        "iso" | "img" => "disk image",
+        "zip" | "tar" | "gz" | "tgz" | "7z" | "rar" | "xz" | "zst" => "archive; is it already extracted?",
+        "raw" | "qcow2" | "vmdk" | "vdi" | "vhdx" | "hdd" | "utm" => "virtual machine disk",
+        "mov" | "mp4" | "mkv" | "avi" | "m4v" => "video",
+        "gguf" | "safetensors" | "ckpt" | "pt" => "ML model weights",
+        "bin" => if lower.contains("model") { "ML model weights" } else { "" },
+        "log" => "log file",
+        "core" => "crash dump",
+        "sparseimage" | "sparsebundle" => "disk image",
+        _ => "",
+    }
+    if hint.is_empty() { .None } else { .Some(hint) }
+}

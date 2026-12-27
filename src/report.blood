@@ -1,0 +1,649 @@
+/// Turns a scan into the report: as text, JSON, a list of actions and a script.
+namespace sleuth
+
+/// Bumped whenever a field is renamed or removed (adding fields doesn't bump it).
+pub const SCHEMA_VERSION: u32 = 1
+
+@derive(std.Json)
+pub struct Report {
+    pub schema_version: u32
+    /// "macos" or "linux".
+    pub platform: str
+    /// ID from /etc/os-release on Linux ("fedora", "nixos", …); "macos" on a Mac.
+    pub distro: str
+    pub is_root: bool
+    /// Every suggestion in one flat list, safest and biggest first. The easiest thing to act on.
+    pub actions: Vec<Action>
+    pub root: str
+    pub stale_days: u64
+    pub scanned_bytes: u64
+    pub files: u64
+    pub dirs: u64
+    pub seconds: f64
+    pub unreadable_dirs: u64
+    pub unreadable_examples: Vec<str>
+    /// Folders whose open never answered and were skipped rather than hanging the walk.
+    pub blocked_dirs: u64
+    pub blocked_examples: Vec<str>
+    pub skipped_mounts: Vec<str>
+    pub volume: Option<Volume>
+    /// Used on the volume but not found under root.
+    pub outside_scan: Option<u64>
+    pub tree: TreeNode
+    pub suspects: Vec<Suspect>
+    pub artifacts: Vec<ArtifactGroup>
+    pub largest_files: Vec<FileOut>
+    pub system: Option<SystemFacts>
+    pub nix: Option<NixReport>
+    pub reclaimable_safe: u64
+    pub reclaimable_review: u64
+}
+
+/// One thing that could be done, with the command to do it. sleuth never runs these.
+@derive(std.Json)
+pub struct Action {
+    /// Stable across runs for the same thing: "<kind>:<path or name>".
+    pub id: str
+    /// "suspect" | "artifact" | "nix-garbage" | "nix-pin" | "nix-tip" | "large-file"
+    pub kind: str
+    pub label: str
+    pub path: Option<str>
+    /// Estimated bytes freed by running the command (not counting anything listed separately).
+    pub bytes: u64
+    pub safety: Safety
+    pub command: str
+    /// The command needs root (it contains sudo, or touches root-owned paths).
+    pub needs_sudo: bool
+    /// For artifacts: the owning project hasn't been touched for stale_days. Never .Some(false).
+    @std.Json(omit_empty)
+    pub stale: Option<bool> = .None
+    @std.Json(omit_empty)
+    pub note: str = ""
+}
+
+@derive(std.Json)
+pub struct TreeNode {
+    pub name: str
+    /// Absolute path; pass it back to sleuth to drill in.
+    pub path: str
+    pub size: u64
+    pub files: u64
+    pub newest: i64
+    @std.Json(omit_empty)
+    pub children: Vec<TreeNode>
+}
+
+@derive(std.Json)
+pub struct Suspect {
+    pub label: str
+    pub path: str
+    pub size: u64
+    pub safety: Safety
+    pub command: str
+    pub note: str
+    /// Bytes inside this folder that are reported as separate suspects.
+    pub nested_reported: u64
+    pub top_children: Vec<TopChild>
+}
+
+/// A folder in a suspect and its size; ["name",bytes] in JSON.
+pub struct TopChild { pub name: str, pub size: u64 }
+
+impl std.Json for TopChild {
+    fn to_json(x: TopChild, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "[")
+        std.json.put_str(mut out, mut at, x.name)
+        std.json.put(mut out, mut at, ",${x.size}]")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> TopChild fails { std.json.Bad } { TopChild.from_json_at(bytes, mut at, 0)? }
+    // A report is only ever written.
+    fn from_json_at(_bytes: [u8], mut at: u64, _depth: u64) -> TopChild fails { std.json.Bad } { fail std.json.Bad { at, expected: "nothing: reports aren't read", found: .Other } }
+    fn absent() -> TopChild fails { std.json.Bad } { fail std.json.Bad { at: 0, expected: "TopChild", found: .Missing } }
+}
+
+@derive(std.Json)
+pub struct ArtifactOut {
+    pub path: str
+    pub size: u64
+    pub project_newest: i64
+    pub stale: bool
+    pub command: str
+}
+
+@derive(std.Json)
+pub struct ArtifactGroup {
+    pub kind: ArtifactKind
+    pub label: str
+    pub safety: Safety
+    pub hint: str
+    pub total: u64 = 0
+    pub count: u64 = 0
+    pub stale_bytes: u64 = 0
+    pub stale_count: u64 = 0
+    pub items: Vec<ArtifactOut> = []
+}
+
+@derive(std.Json)
+pub struct FileOut {
+    pub path: str
+    pub size: u64
+    pub mtime: i64
+    pub hint: Option<str>
+}
+
+/// A report, and what JSON doesn't show of it.
+pub struct Built {
+    pub report: Report
+    /// How to delete each of the largest files; .None when it must not be deleted by hand (the hint says why).
+    pub removals: Vec<Option<str>>
+}
+
+/// What the user asked to see.
+@derive(Copy)
+pub struct Opts {
+    pub depth: u64 = 3
+    pub min_pct: f64 = 1.0
+    pub top: u64 = 15
+    pub stale_days: u64 = 90
+    /// Bytes.
+    pub min_suspect: u64 = 100_000_000
+}
+
+/// A path and its size, for sums.
+priv struct Sized { path: str, size: u64 }
+
+priv fn tree(n: Node, path: str, depth: u64, min: u64) -> TreeNode {
+    TreeNode {
+        name: n.name.clone(),
+        path: pretty(path),
+        size: n.size,
+        files: n.files,
+        newest: n.newest,
+        children: if depth == 0 { [] } else { [tree(c, join(path, c.name), depth - 1, min) for c in n.children if c.size >= min] },
+    }
+}
+
+/// Total size of a set of paths, counting nested paths only once.
+priv fn union_size(move items: Vec<Sized>) -> u64 {
+    items.sort_by { a, b => path_order(a.path, b.path) }
+    let total: u64 = 0
+    let last: Option<u64> = .None
+    for i in 0..items.len() {
+        if last is .Some(l) { if under(items[i].path, items[l].path) { continue } }
+        total += items[i].size
+        last = .Some(i)
+    }
+    total
+}
+
+/// Why a file must not be deleted by hand, if so. Such files are listed, but never get a command.
+priv fn hands_off(p: str) -> Option<str> needs { Sys } {
+    if in_store(p) { return .Some("managed by Nix, don't delete by hand; nix-store --gc frees it once nothing uses it") }
+    if is_git_data(p) { return .Some("Git repository data, deleting it corrupts the repository; git gc there may shrink it") }
+    .None
+}
+
+/// The biggest folders in `n`, at most five.
+priv fn top_children(n: Node) -> Vec<TopChild> {
+    let min = std.num.max(n.size / 20, 50_000_000)
+    let all = [TopChild { name: c.name.clone(), size: c.size } for c in n.children if c.size >= min]
+    all.truncate(5)
+    all
+}
+
+/// Known locations below the scanned folder, and big folders nothing is known about.
+priv fn find_suspects(c: Ctx, res: ScanResult, root: str, o: Opts) -> Vec<Suspect> {
+    let home = c.home ?? ""
+    let out: Vec<Suspect> = []
+    let rules = home_rules()
+    let of_home = rules.len()
+    rules.append_move(system_rules())
+    for i in 0..rules.len() {
+        let r: view Rule = rules[i]
+        let p = in_scan_ns(root, if i < of_home { join(home, r.rel) } else { r.rel.clone() })
+        let .Some(n) = res.root.find(root, p) else { continue }
+        if n.size < o.min_suspect || out.any({ s => s.path == p }) { continue }
+        out.push(Suspect { label: r.label.clone(), path: p.clone(), size: n.size, safety: r.safety, command: r.cmd.replace("{p}", shq(c, p)), note: r.note.clone(), nested_reported: 0, top_children: top_children(n) })
+    }
+    // big app data folders with no specific rule
+    for (rel, what) in app_data_dirs() {
+        let base = in_scan_ns(root, join(home, rel))
+        let .Some(n) = res.root.find(root, base) else { continue }
+        for f in n.children {
+            if f.size < 2_000_000_000 { continue }
+            let p = join(base, f.name)
+            if out.any({ s => under(s.path, p) || under(p, s.path) }) { continue }
+            out.push(Suspect { label: "$what: ${f.name}", path: p.clone(), size: f.size, safety: .Review, command: "${opener()} ${shq(c, p)}", note: "Large app data. Often offline caches, VM images or old versions you can clear inside the app", nested_reported: 0, top_children: top_children(f) })
+        }
+    }
+    // other people's home folders
+    let users = in_scan_ns(root, users_dir())
+    if res.root.find(root, users) is .Some(n) {
+        for f in n.children {
+            if f.size < 1_000_000_000 { continue }
+            let p = join(users, f.name)
+            if pretty(p) == home || f.name == "Shared" || f.name == "linuxbrew" || f.name == "lost+found" { continue }
+            out.push(Suspect { label: "Another user: ${f.name}", path: p, size: f.size, safety: .Personal, command: "", note: "Someone else's home folder (or a leftover from a deleted account)", nested_reported: 0, top_children: [] })
+        }
+    }
+    out.retain { s => !in_store(s.path) }
+    // subtract nested suspects so nothing is double counted
+    let paths = [Sized { path: s.path.clone(), size: s.size } for s in out]
+    for i in 0..out.len() {
+        let inner: Vec<Sized> = []
+        let listed: Vec<str> = []
+        for p in paths {
+            let rest = below(p.path, paths[i].path) ?? ""
+            if rest.is_empty() { continue }
+            listed.push(names(rest)[0].clone())
+            inner.push(Sized { path: p.path.clone(), size: p.size })
+        }
+        out[i].nested_reported = union_size(move inner)
+        out[i].top_children.retain { t => !listed.any({ n => n == t.name }) }
+    }
+    out.sort_by { a, b => if a.safety == b.safety { (b.size - b.nested_reported).cmp(a.size - a.nested_reported) } else { a.safety.cmp(b.safety) } }
+    out
+}
+
+/// Build output and dependencies of projects, by kind.
+priv fn find_leftovers(c: Ctx, res: ScanResult, root: str, o: Opts, suspects: Vec<Suspect>) -> Vec<ArtifactGroup> needs { Sys } {
+    let cutoff = c.now - std.num.min(o.stale_days, 1_000_000_000).to_i64() * 86400
+    let npm = in_scan_ns(root, join(c.home ?? "", ".npm"))
+    let groups = [ArtifactGroup { kind: k, label: k.label(), safety: k.safety(), hint: k.hint() } for k in artifact_kinds()]
+    for a in res.artifacts {
+        if a.size < a.kind.min_size() || a.size < 1_000_000 { continue }
+        // Part of a package, not a project; the Nix section covers the store.
+        if in_store(a.path) { continue }
+        // A submodule's repository can be named node_modules; only .git itself has a safe command (git gc).
+        if !(a.kind is .GitRepo) && is_git_data(a.path) { continue }
+        // Already covered by a suspect (e.g. venvs inside the uv cache, node_modules in ~/.npm/_npx).
+        if suspects.any({ s => under(a.path, s.path) }) || under(a.path, npm) { continue }
+        let stale = known_mtime(a.project_newest) && a.project_newest < cutoff
+        for i in 0..groups.len() {
+            if groups[i].kind != a.kind { continue }
+            groups[i].total += a.size
+            groups[i].count += 1
+            if stale {
+                groups[i].stale_bytes += a.size
+                groups[i].stale_count += 1
+            }
+            groups[i].items.push(ArtifactOut { path: a.path.clone(), size: a.size, project_newest: a.project_newest, stale, command: a.kind.command(shq(c, a.path), shq(c, parent(a.path))) })
+        }
+    }
+    groups.retain { g => g.count > 0 && g.total >= o.min_suspect }
+    groups.sort_by { a, b => b.total.cmp(a.total) }
+    groups
+}
+
+/// `root` is the scanned path; `res.root` its tree.
+pub fn build(c: Ctx, move res: ScanResult, root: str, move volume: Option<Volume>, move system: Option<SystemFacts>, move nix: Option<NixReport>, o: Opts) -> Built needs { Sys, std.sys.Fs } {
+    let total = res.root.size
+    let suspects = find_suspects(c, res, root, o)
+    let artifacts = find_leftovers(c, res, root, o, suspects)
+
+    // --- totals
+    let safe = [Sized { path: s.path.clone(), size: s.size } for s in suspects if s.safety is .Safe]
+    let both = [Sized { path: s.path.clone(), size: s.size } for s in suspects if s.safety is .Safe | .Review]
+    for g in artifacts {
+        for i in g.items {
+            if g.safety is .Safe { safe.push(Sized { path: i.path.clone(), size: i.size }) }
+            both.push(Sized { path: i.path.clone(), size: i.size })
+        }
+    }
+    let reclaimable_safe = union_size(move safe)
+    let reclaimable_review = union_size(move both) - reclaimable_safe
+    if nix is .Some(n) {
+        reclaimable_safe += n.dead_bytes
+        for p in n.pins { if p.kind.removable() { reclaimable_review += p.unique_bytes } }
+    }
+
+    let largest_files: Vec<FileOut> = []
+    let removals: Vec<Option<str>> = []
+    for f in res.largest_files {
+        if largest_files.len() == o.top { break }
+        let keep = hands_off(f.path)
+        removals.push(if keep.is_none() { .Some("rm ${shq(c, f.path)}") } else { .None })
+        largest_files.push(FileOut { path: f.path.clone(), size: f.size, mtime: f.mtime, hint: if keep.is_some() { move keep } else { file_hint(leaf(f.path)) } })
+    }
+
+    let share = total.to_f64() * o.min_pct / 100.0
+    let min_tree: u64 = if share >= 1.8e19 { std.u64.MAX } else if share > 0.0 { share.to_u64() } else { 0 }
+    let shown = tree(res.root, root, o.depth, min_tree)
+    shown.name = root.clone()
+    let actions = list_actions(c, suspects, artifacts, nix, largest_files, removals, o.min_suspect)
+    let outside: Option<u64> = if volume is .Some(v) { .Some(if v.used > total { v.used - total } else { 0 }) } else { .None }
+    let report = Report {
+        schema_version: SCHEMA_VERSION,
+        platform: if is_mac() { "macos" } else { "linux" },
+        distro: distro(),
+        is_root: Sys.geteuid() == 0,
+        actions: move actions,
+        root: root.clone(),
+        stale_days: o.stale_days,
+        scanned_bytes: total,
+        files: res.stats.files,
+        dirs: res.stats.dirs,
+        seconds: res.stats.seconds,
+        unreadable_dirs: res.stats.denied,
+        unreadable_examples: res.stats.denied_paths.clone(),
+        blocked_dirs: res.stats.blocked,
+        blocked_examples: res.stats.blocked_paths.clone(),
+        skipped_mounts: res.stats.skipped_mounts.clone(),
+        volume: move volume,
+        outside_scan: outside,
+        tree: move shown,
+        suspects: move suspects,
+        artifacts: move artifacts,
+        largest_files: move largest_files,
+        system: move system,
+        nix: move nix,
+        reclaimable_safe,
+        reclaimable_review,
+    }
+    Built { report: move report, removals: move removals }
+}
+
+priv fn distro() -> str needs { std.sys.Fs } {
+    if is_mac() { return "macos" }
+    let text = std.sys.Fs.read_text("/etc/os-release") ?? ""
+    for l in text.lines() { if l.starts_with("ID=") { return l[3..].clone().replace("\"", "") } }
+    "linux"
+}
+
+priv fn needs_sudo(cmd: str) -> bool {
+    let words = std.text.split_whitespace(cmd.replace("&", " ").replace(";", " ").replace("|", " "))
+    words.any({ w => w == "sudo" })
+}
+
+priv fn list_actions(c: Ctx, suspects: Vec<Suspect>, artifacts: Vec<ArtifactGroup>, nix: Option<NixReport>, files: Vec<FileOut>, removals: Vec<Option<str>>, min: u64) -> Vec<Action> {
+    let v: Vec<Action> = []
+    // Personal data never becomes an action, even with a command (those just open a folder).
+    for s in suspects {
+        if s.command.is_empty() || s.safety is .Personal { continue }
+        let path = pretty(s.path)
+        v.push(Action { id: "suspect:$path", kind: "suspect", label: s.label.clone(), path: .Some(path), bytes: s.size - s.nested_reported, safety: s.safety, needs_sudo: needs_sudo(s.command), command: s.command.clone(), note: s.note.clone() })
+    }
+    for g in artifacts {
+        for i in g.items {
+            let path = pretty(i.path)
+            v.push(Action { id: "artifact:$path", kind: "artifact", label: g.label.clone(), path: .Some(path), bytes: i.size, safety: g.safety, needs_sudo: false, command: i.command.clone(), stale: if i.stale { .Some(true) } else { .None }, note: dated(c, "project touched", i.project_newest) })
+        }
+    }
+    if nix is .Some(n) {
+        if n.dead_bytes > 0 {
+            v.push(Action { id: "nix-garbage", kind: "nix-garbage", label: "Nix garbage (${n.dead_paths} paths nothing references)", path: .Some(STORE), bytes: n.dead_bytes, safety: .Safe, command: "nix-store --gc", needs_sudo: false })
+        }
+        for p in n.pins {
+            if !p.kind.removable() || p.command.is_empty() || p.links.is_empty() { continue }
+            v.push(Action { id: "nix-pin:${p.links[0]}", kind: "nix-pin", label: p.label.clone(), path: .Some(p.links[0].clone()), bytes: p.unique_bytes, safety: .Review, needs_sudo: needs_sudo(p.command), command: p.command.clone(), note: "${p.links.len()} GC root(s); bytes are what this frees on its own" })
+        }
+        for t in n.tips {
+            let more = ""
+            for i in 1..t.fix.len() {
+                if i > 1 { more.push("\n") }
+                more.push(t.fix[i])
+            }
+            v.push(Action { id: "nix-tip:${t.id}", kind: "nix-tip", label: t.problem.clone(), path: .None, bytes: 0, safety: .Safe, needs_sudo: needs_sudo(t.fix[0]), command: t.fix[0].clone(), note: more })
+        }
+    }
+    for i in 0..files.len() {
+        let f: view FileOut = files[i]
+        if f.size < min { continue }
+        if removals[i] is .Some(command) {
+            let path = pretty(f.path)
+            v.push(Action { id: "large-file:$path", kind: "large-file", label: if f.hint is .Some(h) { h.clone() } else { "large file" }, path: .Some(path), bytes: f.size, safety: .Review, command: command.clone(), needs_sudo: false, note: dated(c, "modified", f.mtime) })
+        }
+    }
+    v.sort_by { a, b => if a.safety == b.safety { b.bytes.cmp(a.bytes) } else { a.safety.cmp(b.safety) } }
+    v
+}
+
+/// The space in front of what belongs to the line above it.
+priv const PAD: str = "                   "
+
+priv fn line(mut o: str, s: str) {
+    o.push(s)
+    o.push("\n")
+}
+
+priv fn safety_tag(c: Ctx, s: Safety) -> str {
+    let t = left(s.label(), 6)
+    match s { .Safe => green(c, t), .Review => yellow(c, t), .Personal => blue(c, t) }
+}
+
+priv fn section(c: Ctx, mut o: str, title: str, sub: str) { line(mut o, "\n${bold(c, cyan(c, title))} ${dim(c, sub)}") }
+
+priv fn print_tree(c: Ctx, mut o: str, n: TreeNode, total: u64, prefix: str) {
+    let breadth: u64 = 8
+    let count = n.children.len()
+    let shown = std.num.min(count, breadth)
+    for i in 0..shown {
+        let f: view TreeNode = n.children[i]
+        let last = i == count - 1
+        let frac = f.size.to_f64() / std.num.max(total, 1).to_f64()
+        line(mut o, "  ${right(human(f.size), 8)}  ${magenta(c, bar(frac, 16))} ${right(fixed(frac * 100.0, 0), 4)}%  ${dim(c, prefix)}${dim(c, if last { "└─ " } else { "├─ " })}${if f.children.is_empty() { f.name.clone() } else { bold(c, f.name) }}")
+        print_tree(c, mut o, f, total, std.text.concat(prefix, if last { "   " } else { "│  " }))
+    }
+    if count > shown {
+        let sum: u64 = 0
+        for i in shown..count { sum += n.children[i].size }
+        line(mut o, "  ${right(dim(c, human(sum)), 8)}  ${std.text.repeat(" ", 16)}        ${dim(c, prefix)}${dim(c, "└─ … ${count - shown} more")}")
+    }
+}
+
+/// The report for people.
+pub fn text(c: Ctx, r: Report) -> str {
+    let o = ""
+    let took = fixed(r.seconds, 1)
+    line(mut o, "${bold(c, "🔎 sleuth")} ${bold(c, tilde(c, r.root))} ${dim(c, "· ${human(r.scanned_bytes)} in ${took}s · ${group(r.files)} files · ${group(r.dirs)} folders")}")
+    if r.volume is .Some(v) {
+        let used = 1.0 - v.avail.to_f64() / std.num.max(v.total, 1).to_f64()
+        let b = bar(used, 30)
+        let painted = if used > 0.9 { red(c, b) } else if used > 0.75 { yellow(c, b) } else { green(c, b) }
+        line(mut o, "   disk $painted ${bold(c, human(v.avail))} free of ${human(v.total)}   ${dim(c, "(volume ${v.mount} holds ${human(v.used)})")}")
+        let out = r.outside_scan ?? 0
+        if out > 1_000_000_000 {
+            let place = if v.mount == r.root { "not visible to the walk (snapshots, purgeable, unreadable folders)" } else { "on this volume but outside this folder (apps, system data, other users, snapshots). Run sleuth / to see it" }
+            line(mut o, "   ${bold(c, human(out))} ${dim(c, place)}")
+        }
+    }
+
+    section(c, mut o, "WHERE IT IS", "(folders ≥ 1% of total; re-run on any path to drill in)")
+    line(mut o, "  ${right(bold(c, human(r.tree.size)), 8)}  ${bold(c, tilde(c, r.tree.name))}")
+    print_tree(c, mut o, r.tree, r.tree.size, "")
+    suspects_section(c, mut o, r)
+    leftovers_section(c, mut o, r)
+
+    if !r.largest_files.is_empty() {
+        section(c, mut o, "LARGEST FILES", "")
+        for f in r.largest_files {
+            let hint = if f.hint is .Some(h) { dim(c, "  $h") } else { "" }
+            line(mut o, "  ${right(bold(c, human(f.size)), 8)}  ${left(dim(c, age(c, f.mtime)), 9)} ${tilde(c, f.path)}$hint")
+        }
+    }
+    let outside = outside_lines(c, r)
+    if !outside.is_empty() {
+        section(c, mut o, "OUTSIDE THE WALK", "")
+        for l in outside { line(mut o, "  $l") }
+    }
+    if r.nix is .Some(n) { nix_section(c, mut o, n) }
+
+    section(c, mut o, "VERDICT", "")
+    line(mut o, "  ${bold(c, green(c, human(r.reclaimable_safe)))} reclaimable with little risk, plus ${bold(c, yellow(c, human(r.reclaimable_review)))} worth a look.")
+    let arrow = cyan(c, "→")
+    if !r.tree.children.is_empty() { line(mut o, "  $arrow sleuth ${shq(c, join(r.tree.name, r.tree.children[0].name))}   ${dim(c, "drill into the biggest folder")}") }
+    line(mut o, "  $arrow sleuth ${shq(c, r.root)} --script cleanup.sh   ${dim(c, "every suggestion as a commented-out script you review and edit")}")
+    o
+}
+
+priv fn suspects_section(c: Ctx, mut o: str, r: Report) {
+    if r.suspects.is_empty() { return }
+    section(c, mut o, "SUSPECTS", "(known space hogs. Commands are suggestions; sleuth never deletes)")
+    for s in r.suspects {
+        let extra = if s.nested_reported > 0 { dim(c, " (+${human(s.nested_reported)} listed separately)") } else { "" }
+        line(mut o, "  ${safety_tag(c, s.safety)} ${right(bold(c, human(s.size - s.nested_reported)), 8)}  ${s.label}  ${dim(c, tilde(c, s.path))}$extra")
+        if !s.top_children.is_empty() {
+            let parts = ["${t.name} ${human(t.size)}" for t in s.top_children]
+            line(mut o, "$PAD${dim(c, "biggest: ${std.text.join(parts, " · ")}")}")
+        }
+        if !s.note.is_empty() { line(mut o, "$PAD${dim(c, s.note)}") }
+        if !s.command.is_empty() { line(mut o, "$PAD${cyan(c, "→")} ${s.command}") }
+    }
+}
+
+priv fn leftovers_section(c: Ctx, mut o: str, r: Report) {
+    if r.artifacts.is_empty() { return }
+    section(c, mut o, "PROJECT LEFTOVERS", "(dependencies and build output that can be rebuilt)")
+    for g in r.artifacts {
+        let stale = if g.stale_count > 0 { " · ${yellow(c, human(g.stale_bytes))} in ${g.stale_count} projects untouched ${r.stale_days}+ days" } else { "" }
+        line(mut o, "  ${safety_tag(c, g.safety)} ${right(bold(c, human(g.total)), 8)}  ${bold(c, g.label)}  ${dim(c, "${g.count} dirs")}$stale")
+        for k in 0..std.num.min(g.items.len(), 5) {
+            let i: view ArtifactOut = g.items[k]
+            let when = dated(c, "project touched", i.project_newest)
+            line(mut o, "         ${right(human(i.size), 8)}  ${tilde(c, i.path)}  ${if i.stale { yellow(c, when) } else { dim(c, when) }}")
+        }
+        if g.items.len() > 5 { line(mut o, "$PAD${dim(c, "… ${g.items.len() - 5} more (all of them are in --script / --json)")}") }
+        line(mut o, "$PAD${cyan(c, "→")} ${dim(c, g.hint)}")
+    }
+}
+
+/// " (e.g. ~/x)" for the first of some paths.
+priv fn example(c: Ctx, all: Vec<str>) -> str { if all.is_empty() { "" } else { dim(c, " (e.g. ${tilde(c, all[0])})") } }
+
+priv fn outside_lines(c: Ctx, r: Report) -> Vec<str> {
+    let out: Vec<str> = []
+    let arrow = cyan(c, "→")
+    if r.system is .Some(s) {
+        if !s.local_snapshots.is_empty() {
+            out.push("${bold(c, "${s.local_snapshots.len()}")} local Time Machine snapshot(s). They can hold deleted files' space; macOS frees it under pressure. $arrow tmutil listlocalsnapshots /")
+        }
+        let held: u64 = 0
+        let who: Vec<str> = []
+        for d in s.deleted_open {
+            held += d.bytes
+            if who.len() < 3 { who.push("${d.process} (pid ${d.pid}) ${human(d.bytes)}") }
+        }
+        if held >= 100_000_000 {
+            out.push("${bold(c, human(held))} in deleted files still held open by running processes; freed when they close them or restart. ${dim(c, std.text.join(who, " · "))} ${cyan(c, "→ sudo lsof +L1")}")
+        } else if !s.saw_all_processes && !r.is_root { out.push(dim(c, "couldn't check other users' processes for deleted-but-open files (run with sudo)")) }
+        for v in s.sibling_volumes {
+            let place: view str = if v.mount.is_empty() { v.name } else { v.mount }
+            let hint = match place {
+                "/nix" => if r.nix.is_some() { "see NIX STORE below" } else { "$arrow nix-collect-garbage -d && nix store optimise" },
+                "/System/Volumes/VM" => "swap + sleep image; shrinks after a reboot",
+                "/" => "sealed macOS system; not reclaimable",
+                _ => if place.starts_with("/System/Volumes/") { "managed by macOS" } else { "another volume sharing this disk's free space" },
+            }
+            let label = if v.mount.is_empty() { "${v.name} (not mounted)" } else { "${v.name} ${dim(c, "at ${v.mount}")}" }
+            out.push("${right(bold(c, human(v.used)), 8)}  $label  ${dim(c, hint)}")
+        }
+    }
+    if r.unreadable_dirs > 0 { out.push("${yellow(c, group(r.unreadable_dirs))} folders were unreadable, so totals are low. ${unreadable_hint()}${example(c, r.unreadable_examples)}") }
+    if r.blocked_dirs > 0 { out.push("${yellow(c, group(r.blocked_dirs))} folders never answered and were skipped instead of hanging the walk. ${blocked_hint()}${example(c, r.blocked_examples)}") }
+    if !r.skipped_mounts.is_empty() {
+        let all = [tilde(c, p) for p in r.skipped_mounts]
+        all.truncate(4)
+        out.push("skipped other filesystems: ${std.text.join(all, ", ")} ${dim(c, "(use --cross-mounts to include)")}")
+    }
+    out
+}
+
+priv const SMALL_PIN: u64 = 50_000_000
+
+priv fn nix_section(c: Ctx, mut o: str, n: NixReport) {
+    section(c, mut o, "NIX STORE", "(${human(n.store_bytes)} on disk · ${group(n.store_paths)} store paths · what keeps them alive, analyzed in ${fixed(n.seconds, 1)}s)")
+    let arrow = cyan(c, "→")
+    if n.dead_paths > 0 {
+        line(mut o, "  ${safety_tag(c, .Safe)} ${right(bold(c, human(n.dead_bytes)), 8)}  Garbage right now ${dim(c, "(${n.dead_paths} paths nothing references)")}")
+        line(mut o, "$PAD$arrow nix-store --gc")
+    }
+    let small: u64 = 0
+    for p in n.pins {
+        if !p.kind.removable() { continue }
+        if p.unique_bytes < SMALL_PIN {
+            small += 1
+            continue
+        }
+        let when = match p.kind {
+            .OldGenerations => "made ${age(c, p.oldest)} to ${age(c, p.newest)}. Deleting them removes those rollback points",
+            .BuildResult => dated(c, "built", p.newest),
+            .Direnv => dated(c, "last refreshed", p.newest),
+            _ => dated(c, "created", p.newest),
+        }
+        line(mut o, "  ${safety_tag(c, .Review)} ${right(bold(c, human(p.unique_bytes)), 8)}  ${p.label}  ${dim(c, when)}")
+        if !p.command.is_empty() { line(mut o, "$PAD$arrow ${p.command}") }
+    }
+    if n.shared_removable_bytes >= 100_000_000 { line(mut o, "$PAD${dim(c, "+ ${human(n.shared_removable_bytes)} more shared between the items above, freed only once all of them go")}") }
+    if small > 0 { line(mut o, "$PAD${dim(c, "$small more GC roots each pin < 50 MB on their own (see --json)")}") }
+    for p in n.pins {
+        if p.kind is .Runtime && p.unique_bytes >= SMALL_PIN { line(mut o, "  ${safety_tag(c, .Personal)} ${right(human(p.unique_bytes), 8)}  held by running processes ${dim(c, "(freed after they exit)")}") }
+    }
+    for p in n.pins {
+        if p.kind is .InUse {
+            line(mut o, "  ${left(dim(c, "IN USE"), 6)} ${right(dim(c, human(p.closure_bytes)), 8)}  ${dim(c, "current system + home generations (not reclaimable)")}")
+            break
+        }
+    }
+    for t in n.tips {
+        line(mut o, "  ${yellow(c, "TIP   ")}           ${t.problem}")
+        for i in 0..t.fix.len() { line(mut o, "$PAD$arrow ${if i == 0 { t.fix[i].clone() } else { dim(c, t.fix[i]) }}") }
+    }
+    for note in n.notes { line(mut o, "  ${dim(c, note)}") }
+}
+
+/// Writes `text` as comments, whatever it holds: paths can contain newlines, and every line of
+/// them must stay commented out.
+priv fn comment(mut o: str, text: str) { for l in text.replace("\r", "\n").split("\n") { line(mut o, "# $l") } }
+
+/// A cleanup script where every action is commented out. You uncomment what you want.
+pub fn script(c: Ctx, b: Built) -> str {
+    let r: view Report = b.report
+    let o = "#!/usr/bin/env bash\n"
+    comment(mut o, "Generated by sleuth for ${r.root} (${human(r.scanned_bytes)} scanned)")
+    comment(mut o, "Every action is COMMENTED OUT. Read each one, uncomment the lines you want, then run:")
+    comment(mut o, "  bash <this file>")
+    comment(mut o, "SAFE = regenerates automatically · REVIEW = look first · YOURS = personal data")
+    o.push("\nset -euo pipefail\n\n")
+    comment(mut o, "===== Suspects =====")
+    for s in r.suspects {
+        if s.command.is_empty() { continue }
+        o.push("\n")
+        comment(mut o, "[${s.safety.label()}] ${human(s.size)} · ${s.label}  (${s.path})")
+        if !s.note.is_empty() { comment(mut o, "  ${s.note}") }
+        comment(mut o, s.command)
+    }
+    for g in r.artifacts {
+        o.push("\n")
+        comment(mut o, "===== [${g.safety.label()}] ${g.label} · ${human(g.total)} in ${g.count} dirs. ${g.hint} =====")
+        for i in g.items {
+            comment(mut o, "${if i.stale { "stale " } else { "" }}${right(human(i.size), 8)}  ${dated(c, "project touched", i.project_newest)}")
+            comment(mut o, i.command)
+        }
+    }
+    if r.nix is .Some(n) {
+        o.push("\n")
+        comment(mut o, "===== Nix store (${human(n.store_bytes)} on disk) =====")
+        o.push("\n")
+        comment(mut o, "[SAFE] ${human(n.dead_bytes)} · garbage nothing references")
+        comment(mut o, "nix-store --gc")
+        for p in n.pins {
+            if !p.kind.removable() || p.command.is_empty() { continue }
+            o.push("\n")
+            comment(mut o, "[REVIEW] ${human(p.unique_bytes)} freed on its own · ${p.label}")
+            comment(mut o, p.command)
+        }
+        for t in n.tips {
+            o.push("\n")
+            comment(mut o, "[TIP] ${t.problem}")
+            for f in t.fix { comment(mut o, f) }
+        }
+    }
+    o.push("\n")
+    comment(mut o, "===== Largest files =====")
+    for i in 0..r.largest_files.len() {
+        let f: view FileOut = r.largest_files[i]
+        comment(mut o, "${right(human(f.size), 8)}  ${age(c, f.mtime)}${if f.hint is .Some(h) { " · $h" } else { "" }}")
+        if b.removals[i] is .Some(cmd) { comment(mut o, cmd) } else { comment(mut o, "  leave alone: ${debugged(pretty(f.path))}") }
+    }
+    o
+}

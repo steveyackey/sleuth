@@ -1,0 +1,105 @@
+name: Binaries
+
+# Builds what a release ships and runs each binary on a machine without Nix.
+# CI calls this on every change, release.yml once a release is made.
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: What to build
+        type: string
+        required: true
+      label:
+        description: Names the archives, sleuth-<label>-<target>.tar.gz
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux binaries are static (musl): they run on any distro, NixOS included.
+          # Blood's Linux wrapper needs unprivileged user namespaces, which Ubuntu 24.04 restricts.
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-musl }
+          - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-musl }
+          # Nix has dropped Intel macOS, so that one is cross-built.
+          - { os: macos-latest, target: x86_64-apple-darwin }
+          - { os: macos-latest, target: aarch64-apple-darwin }
+    runs-on: ${{ matrix.os }}
+    env:
+      TARGET: ${{ matrix.target }}
+      NAME: sleuth-${{ inputs.label }}-${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: cachix/install-nix-action@v32
+      - run: nix build -L ".#sleuth-$TARGET"
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir "$NAME" dist
+          cp result/bin/sleuth README.md AGENTS.md LICENSE "$NAME/"
+          chmod u+w "$NAME/sleuth"
+          tar czf "dist/$NAME.tar.gz" "$NAME"
+          cd dist && shasum -a 256 "$NAME.tar.gz" > "$NAME.tar.gz.sha256"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.NAME }}
+          path: dist/
+          if-no-files-found: error
+
+  run:
+    name: Run (${{ matrix.target }})
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+          - { os: macos-15-intel, target: x86_64-apple-darwin }
+          - { os: macos-latest, target: aarch64-apple-darwin }
+    runs-on: ${{ matrix.os }}
+    env:
+      NAME: sleuth-${{ inputs.label }}-${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ env.NAME }}
+          path: dist
+      - name: Smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd dist && shasum -a 256 -c "$NAME.tar.gz.sha256" && tar xzf "$NAME.tar.gz")
+          bin="dist/$NAME/sleuth"
+          version=$(sed -n 's/^ *version: "\([^"]*\)".*/\1/p' package.blood)
+          test "$($bin --version)" = "sleuth $version"
+          $bin --help > /dev/null
+          $bin . --no-color > /dev/null
+          $bin "$HOME" --actions --no-nix > actions.ndjson
+          jq -e -s 'all(.[]; has("id") and has("command") and has("safety"))' actions.ndjson
+          $bin . --json > report.json
+          jq -e '.schema_version == 1 and (.actions | type == "array") and .tree.path != null and .volume.total > 0' report.json
+          # Within 5% of du, which also counts the folders themselves.
+          size=$($bin /usr/share --json --no-nix --no-system | jq .scanned_bytes)
+          du=$(($({ du -skx /usr/share 2> /dev/null || true; } | cut -f1) * 1024))
+          echo "sleuth $size, du $du"
+          test $((size * 100)) -gt $((du * 95)) && test $((size * 100)) -lt $((du * 105))
+          set +e; $bin /nonexistent --json 2> err.json; code=$?; set -e
+          test "$code" -eq 2
+          jq -e '.exit_code == 2 and (.error | length > 0)' err.json

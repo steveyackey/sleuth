@@ -1,0 +1,41 @@
+namespace sleuth
+
+const QUIET: Ctx = Ctx { home: .None }
+
+fn args_of(given: Vec<str>, from_env: Option<str>) -> Args {
+    match move parse(QUIET, given, from_env) {
+        .Run { args } => args,
+        _ => Args { path: .Some("not a run") },
+    }
+}
+
+fn mistake(given: Vec<str>) -> str {
+    match move parse(QUIET, given, .None) {
+        .Wrong { text } => text.split("\n")[0].clone(),
+        _ => "none",
+    }
+}
+
+test "options are read in every way they can be written" {
+    for given in ["-d 5 /x", "-d5 /x", "-d=5 /x", "--depth 5 /x", "/x --depth=5"] {
+        let a = args_of(given.split(" "), .None)
+        assert a.show.depth == 5
+        assert a.path == .Some("/x")
+    }
+    assert args_of(["--", "--json"], .None).path == .Some("--json")
+    assert args_of(["--min-mb", "7"], .None).show.min_suspect == 7_000_000
+}
+
+test "SLEUTH_THREADS counts unless -j is given" {
+    assert args_of([], .Some("7")).threads == .Some(7)
+    assert args_of(["-j", "3"], .Some("7")).threads == .Some(3)
+    assert args_of([], .None).threads == .None
+}
+
+test "mistakes are named" {
+    assert mistake(["--bogus"]) == "error: unexpected argument '--bogus' found"
+    assert mistake(["-d", "x"]) == "error: invalid value 'x' for '--depth <N>': invalid digit found in string"
+    assert mistake(["-d"]) == "error: a value is required for '--depth <N>' but none was supplied"
+    assert mistake(["--json", "--actions"]) == "error: the argument '--json' cannot be used with '--actions'"
+    assert mistake(["a", "b"]) == "error: unexpected argument 'b' found"
+}
