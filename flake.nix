@@ -42,6 +42,8 @@
       };
       package = source // {
         entry = "sleuth.main";
+        # Blood builds for recent CPUs (AVX2, Armv8.2) unless told otherwise. That gains nothing here.
+        extraEnv.BLOOD_CPU = "generic";
         meta = {
           description = "Read-only disk-space detective for macOS and Linux";
           homepage = "https://github.com/steveyackey/sleuth";
@@ -89,7 +91,9 @@
           # Static, so it runs on any distro.
           "sleuth-${cpu}-unknown-linux-musl" = portable "${cpu}-unknown-linux-musl" {
             clang = muslClang;
-            extraEnv.BLOOD_MUSL_SYSROOT = "${muslSysroot}";
+            extraEnv = package.extraEnv // {
+              BLOOD_MUSL_SYSROOT = "${muslSysroot}";
+            };
           };
         }
         // lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
