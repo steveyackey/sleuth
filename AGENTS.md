@@ -73,6 +73,6 @@ sleuth is written in Blood. The compiler comes from the flake (`blood-nix`), nev
 - **Commits must be [Conventional Commits](https://www.conventionalcommits.org)** (`feat:`, `fix:`, `docs:`, `ci:`,
   `chore:`, …; `!` for breaking changes). CI enforces this on every PR commit and on the PR title.
 - Releases are automatic. On each push to `main`, release-please opens or updates a release PR (version bump +
-  CHANGELOG). Merging it tags `vX.Y.Z`, creates the GitHub release and attaches the binaries for
-  x86_64/aarch64 Linux and macOS. Don't bump versions or edit CHANGELOG.md by hand: the version is in
+  CHANGELOG). Merging it tags `vX.Y.Z`, drafts the GitHub release, attaches the binaries for x86_64/aarch64 Linux and
+  macOS, then publishes it. If it stays a draft, a job failed or never got a runner: `gh run rerun <id> --failed`. Don't bump versions or edit CHANGELOG.md by hand: the version is in
   `package.blood` and `src/cli.blood`, on the lines marked `x-release-please-version`.

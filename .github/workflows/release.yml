@@ -3,8 +3,9 @@ name: Release
 # On every push to main, release-please:
 #  - keeps a release PR open with the version bump and CHANGELOG, from the Conventional
 #    Commits since the last tag;
-#  - when that PR is merged, tags vX.Y.Z and creates the GitHub release. The other jobs
-#    then build, try out and attach the binaries.
+#  - when that PR is merged, tags vX.Y.Z and drafts the GitHub release. The other jobs
+#    then build, try out and attach the binaries, and publish it. If one fails, the release
+#    stays a draft: rerun the failed jobs.
 # That happens here rather than in a separate on-release workflow because events created
 # with GITHUB_TOKEN don't trigger other workflows.
 
@@ -46,8 +47,8 @@ jobs:
       ref: ${{ needs.release.outputs.tag }}
       label: ${{ needs.release.outputs.tag }}
 
-  attach:
-    name: Attach binaries
+  publish:
+    name: Attach binaries and publish
     needs: [release, binaries]
     runs-on: ubuntu-latest
     permissions:
@@ -61,4 +62,6 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.release.outputs.tag }}
-        run: gh release upload "$TAG" dist/* --clobber
+        run: |
+          gh release upload "$TAG" dist/* --clobber
+          gh release edit "$TAG" --draft=false --latest
