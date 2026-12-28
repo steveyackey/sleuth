@@ -68,7 +68,8 @@ sleuth is written in Blood. The compiler comes from the flake (`blood-nix`), nev
   `std.os.target() is .MacOs` in the function that makes the call, or the Linux build won't link.
 - Struct layouts differ per target: Intel and Apple-silicon macOS (`statfs`), glibc and musl. Release binaries are the
   flake's `sleuth-<target>` packages: static musl on Linux, and an Intel macOS one cross-built on Apple silicon.
-  CI runs all four on machines without Nix.
+  CI runs all four on machines without Nix. The flake sets `BLOOD_CPU=generic`, or Blood would need a CPU with AVX2 or
+  Armv8.2, which was no faster when measured.
 - **Commits must be [Conventional Commits](https://www.conventionalcommits.org)** (`feat:`, `fix:`, `docs:`, `ci:`,
   `chore:`, …; `!` for breaking changes). CI enforces this on every PR commit and on the PR title.
 - Releases are automatic. On each push to `main`, release-please opens or updates a release PR (version bump +
